@@ -9,6 +9,7 @@ declare(strict_types=1);
 namespace RobiNN\Pca\Dashboards\Redis;
 
 use Exception;
+use RobiNN\Pca\Config;
 use RobiNN\Pca\Dashboards\AnalysisTrait;
 use RobiNN\Pca\Format;
 use RobiNN\Pca\Http;
@@ -163,7 +164,7 @@ trait RedisAnalysis {
         $pattern = trim((string) Http::get('pattern', '*', true));
 
         return [
-            'sample_size' => max(100, min((int) Http::get('sample', $this->default_sample), 500_000)),
+            'sample_size' => max(100, min((int) Http::get('sample', $this->default_sample), (int) Config::get('redisoptions.maxsample', 500_000))),
             'pattern'     => $pattern !== '' ? $pattern : '*',
             'total_keys'  => $this->redis->databaseSize(),
         ];
