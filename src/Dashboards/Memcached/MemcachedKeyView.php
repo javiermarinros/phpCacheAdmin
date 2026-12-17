@@ -22,19 +22,22 @@ trait MemcachedKeyView {
     private function viewKey(): string {
         $key = Http::get('key', '', true);
 
-        if (!$this->memcached->exists($key)) {
+        // Read once with all metadata, it does not bump the key in the LRU or mark it as fetched.
+        $item = $this->memcached->getItem($key);
+
+        if ($item === null) {
             Http::redirect();
+
+            return '';
         }
 
-        $info = $this->memcached->getKeyMeta($key);
-        $ttl = $info['exp'] ?? null;
-        $ttl = $ttl === 0 ? -1 : $ttl;
+        $ttl = $item['exp'] === 0 ? -1 : $item['exp'];
 
         if (isset($_GET['export'])) {
             Helpers::export(
                 [['key' => $key, 'ttl' => $ttl]],
                 $key,
-                fn (string $key): string => base64_encode((string) $this->memcached->get($key))
+                fn (string $key): ?array => $this->exportValue($key)
             );
         }
 
@@ -47,43 +50,135 @@ trait MemcachedKeyView {
             }
         }
 
-        $value = (string) $this->memcached->get($key);
+        if (isset($_POST['change_ttl'])) {
+            if (!Csrf::validateToken(Http::post('csrf_token', ''))) {
+                Helpers::alert('Invalid CSRF token.', 'error');
+            } else {
+                $this->memcached->touch($key, max(0, Http::post('ttl', 0)));
+                Http::redirect([], ['view' => 'key', 'key' => $key]);
+                $item = $this->memcached->getItem($key) ?? $item;
+                $ttl = $item['exp'] === 0 ? -1 : $item['exp'];
+            }
+        }
 
-        $mode = Http::get('value_mode', Value::MODE_FORMATTED);
-        $mode = Value::isMode($mode) ? $mode : Value::MODE_FORMATTED;
+        $value = $item['value'];
+        $flags = $this->usesExtension() ? 0 : $item['flags'];
+        $decompressed = MemcachedFlags::decompress($value, $flags);
 
-        [$formatted_value, $encode_fn, $is_formatted] = Value::format($value, $mode);
+        $mode = Value::mode();
+
+        // Raw and hex show the bytes as stored.
+        [$formatted_value, $encode_fn, $is_formatted] = Value::format($mode === Value::MODE_FORMATTED ? ($decompressed ?? $value) : $value, $mode);
+        $editable = Value::isEditable($decompressed ?? $value, $encode_fn);
 
         return $this->template->render('partials/view_key', [
             'key'        => $key,
             'value'      => $formatted_value,
-            'ttl'        => $ttl ? Format::seconds($ttl) : null,
-            'size'       => isset($info['size']) ? Format::bytes($info['size']) : null,
+            'ttl'        => match (true) {
+                $ttl > 0 => Format::seconds($ttl),
+                $ttl === -1 => -1, // the template shows "Doesn't expire"
+                default => null,
+            },
+            'expires_at' => $ttl > 0 ? Format::time(time() + $ttl) : null,
+            'size'       => Format::bytes($item['size']),
+            'meta'       => $this->keyViewMeta($item, $flags),
+            'ttl_form'   => true,
             'encode_fn'  => $encode_fn,
             'formatted'  => $is_formatted,
             'value_mode' => $mode,
-            'edit_url'   => Http::queryString(['ttl'], ['form' => 'edit', 'key' => $key]),
-            'view_url'   => Http::queryString(['ttl'], ['view' => 'key', 'key' => $key]),
-            'export_url' => Http::queryString(['ttl', 'view', 'p', 'key'], ['export' => 'key']),
+            'editable'   => $editable,
+            'edit_url'   => Http::queryString([], ['form' => 'edit', 'key' => $key]),
+            'view_url'   => Http::queryString([], ['view' => 'key', 'key' => $key]),
+            'export_url' => Http::queryString(['view', 'p', 'key'], ['export' => 'key']),
         ]);
     }
 
     /**
+     * Badges shown next to the TTL and size.
+     *
+     * @param array<string, mixed> $item
+     *
+     * @return array<int, array{label: string, value: string, title?: string, color?: string}>
+     */
+    private function keyViewMeta(array $item, int $flags): array {
+        $meta = [];
+
+        if ($item['la'] !== null) {
+            $meta[] = ['label' => 'Last used', 'value' => $item['la'] === 0 ? 'just now' : Format::seconds($item['la']).' ago'];
+        }
+
+        if ($item['fetch'] !== null) {
+            $meta[] = [
+                'label' => 'Fetched',
+                'value' => $item['fetch'] ? 'Yes' : 'Never',
+                'title' => $item['fetch'] ? 'The key was read since it was stored.' : 'Nobody has read the key since it was stored.',
+                'color' => $item['fetch'] ? 'green' : 'orange',
+            ];
+        }
+
+        if ($item['flags'] !== 0) {
+            $notes = MemcachedFlags::describe($flags);
+            $meta[] = [
+                'label' => 'Flags',
+                'value' => $notes !== [] ? $item['flags'].' · '.implode(', ', $notes) : (string) $item['flags'],
+                'title' => $notes !== [] ? 'As the PHP memcached extension sets them.' : 'Client flags set by the client library.',
+                'color' => 'purple',
+            ];
+
+            if (MemcachedFlags::isCompressed($flags) && MemcachedFlags::decompress($item['value'], $flags) === null) {
+                $meta[] = ['label' => 'Compression', 'value' => 'cannot be decompressed', 'color' => 'red'];
+            }
+        }
+
+        if ($item['cas'] !== null) {
+            $meta[] = ['label' => 'CAS', 'value' => (string) $item['cas']];
+        }
+
+        return $meta;
+    }
+
+    /**
+     * False when the key was not saved, the form then keeps what was typed.
+     *
      * @throws MemcachedException
      */
-    public function saveKey(): void {
+    public function saveKey(): bool {
         $key = Http::post('key', '');
         $expire = Http::post('expire', 0);
         $old_key = Http::post('old_key', '');
+        $checksum = Http::post('checksum', '');
+        $flags = $this->usesExtension() ? 0 : max(0, min(Http::post('flags', 0), 4_294_967_295));
         $value = Value::converter(Http::post('value', ''), Http::post('encoder', ''), 'save');
 
-        if ($old_key !== '' && $old_key !== $key) { // @phpstan-ignore-line
+        if ($checksum !== '' && $checksum !== $this->valueChecksum($old_key)) {
+            return Helpers::formError(Value::changedMessage());
+        }
+
+        // New and renamed keys.
+        if ($key !== $old_key && $this->memcached->exists($key)) {
+            return Helpers::formError(Value::existsMessage($key));
+        }
+
+        $this->memcached->set($key, $value, $expire, $flags);
+
+        if ($old_key !== '' && $old_key !== $key) {
             $this->memcached->delete($old_key);
         }
 
-        $this->memcached->set($key, $value, $expire);
+        Http::redirect([], ['view' => 'key', 'key' => $key]);
 
-        Http::redirect([], ['view' => 'key', 'ttl' => $expire, 'key' => $key]);
+        return true;
+    }
+
+    /**
+     * Of the stored value, as the edit form read it, '' when the key is gone.
+     *
+     * @throws MemcachedException
+     */
+    private function valueChecksum(string $key): string {
+        $item = $key !== '' ? $this->memcached->getItem($key) : null;
+
+        return $item !== null ? Value::checksum($item['value']) : '';
     }
 
     /**
@@ -92,40 +187,67 @@ trait MemcachedKeyView {
      * @throws MemcachedException
      */
     private function form(): string {
-        $key = Http::get('key', '', true);
-        $expire = Http::get('ttl', 0);
+        $old_key = Http::get('key', '', true);
+
+        // A refused save shows the form again with what was typed.
+        $refused = false;
+
+        if (isset($_POST['submit'])) {
+            if (Csrf::validateToken(Http::post('csrf_token', ''))) {
+                $refused = !$this->saveKey();
+            } else {
+                Helpers::alert('Invalid CSRF token.', 'error');
+                $refused = true;
+            }
+        }
+
+        $key = $refused || $old_key === '' ? Http::post('key', '') : $old_key;
+        $expire = $refused ? Http::post('expire', 0) : Http::get('ttl', 0);
         $expire = $expire === -1 ? 0 : $expire;
+        $flags = $refused ? Http::post('flags', 0) : 0;
+        $checksum = '';
 
         $encoder = Http::get('encoder', 'none');
         $value = Http::post('value', '');
 
-        if (isset($_GET['key']) && $this->memcached->exists($key)) {
-            $value = (string) $this->memcached->get($key);
+        $item = $old_key !== '' ? $this->memcached->getItem($old_key) : null;
+
+        if ($item !== null) {
+            $checksum = Value::checksum($item['value']);
+        }
+
+        if (!$refused && $item !== null) {
+            $value = $item['value'];
+            $flags = $this->usesExtension() ? 0 : $item['flags'];
+
+            // The value is edited decompressed and saved as is, so the compression bits are dropped, the client reads it either way.
+            if (($decompressed = MemcachedFlags::decompress($value, $flags)) !== null) {
+                $value = $decompressed;
+                $flags &= ~MemcachedFlags::COMPRESSION_BITS;
+            }
 
             // Without the remaining TTL, saving an edit would make an expiring key permanent.
             if (!isset($_GET['ttl'])) {
-                $remaining = (int) ($this->memcached->getKeyMeta($key)['exp'] ?? 0);
-                $expire = max(0, $remaining);
+                $expire = max(0, $item['exp']);
             }
         }
 
-        if (isset($_POST['submit'])) {
-            if (Csrf::validateToken(Http::post('csrf_token', ''))) {
-                $this->saveKey();
-            } else {
-                Helpers::alert('Invalid CSRF token.', 'error');
-            }
-        }
+        $value = $refused ? $value : Value::converter($value, $encoder, 'view'); // What was typed is decoded already.
 
-        $value = Value::converter($value, $encoder, 'view');
+        if (!Value::isEditable($value)) {
+            return $this->template->render('components/alert', ['message' => Value::binaryMessage(), 'alert_color' => 'error', 'inline' => true]);
+        }
 
         return $this->template->render('partials/form', [
-            'exp_attr' => 'min="0" max="2592000"',
+            'exp_attr' => 'min="0"',
             'key'      => $key,
+            'old_key'  => $old_key,
+            'checksum' => $checksum,
             'value'    => $value,
             'expire'   => $expire,
             'encoders' => Config::getEncoders(),
             'encoder'  => $encoder,
+            'flags'    => $this->usesExtension() ? null : $flags,
         ]);
     }
 }

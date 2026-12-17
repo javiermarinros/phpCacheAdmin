@@ -14,7 +14,7 @@ use RobiNN\Pca\Dashboards\DashboardException;
 use RobiNN\Pca\Dashboards\RemoteClient;
 
 /**
- * Against pca-remote.php served by the PHP built-in server, the client is the only part that speaks HTTP.
+ * Against pca-remote.php served by the PHP built-in server.
  */
 final class RemoteClientTest extends TestCase {
     private const TOKEN = 'pu-test-token-0123456789abcdef0123456789';
@@ -92,6 +92,11 @@ final class RemoteClientTest extends TestCase {
 
         $this->assertSame(RemoteClient::PROTOCOL, $data['protocol']);
         $this->assertArrayHasKey('entries', $data);
+        $this->assertSame('PHP '.PHP_VERSION.', protocol '.RemoteClient::PROTOCOL, RemoteClient::summary($data));
+    }
+
+    public function testSummaryOfAnOlderMinor(): void {
+        $this->assertSame('PHP 8.2.0, protocol 1 (update pca-remote.php to '.RemoteClient::PROTOCOL.')', RemoteClient::summary(['php' => '8.2.0', 'protocol' => 1]));
     }
 
     /**

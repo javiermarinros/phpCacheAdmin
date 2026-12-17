@@ -74,13 +74,13 @@ final class HelpersTest extends TestCase {
      * @throws JsonException
      */
     public function testImport(): void {
-        $_FILES['import'] = [
+        Request::setFile('import', [
             'name'     => 'test.json',
             'type'     => 'application/json',
             'tmp_name' => __DIR__.'/test.json',
             'error'    => 0,
             'size'     => 1234,
-        ];
+        ]);
 
         file_put_contents($_FILES['import']['tmp_name'], json_encode([
             ['key' => 'testkey1', 'value' => 'value1', 'ttl' => 3600],
@@ -113,7 +113,7 @@ final class HelpersTest extends TestCase {
      * @throws JsonException
      */
     public function testImportCounts(): void {
-        $_FILES['import'] = ['name' => 'test.json', 'type' => 'application/json', 'tmp_name' => __DIR__.'/test.json', 'error' => 0, 'size' => 1];
+        Request::setFile('import', ['name' => 'test.json', 'type' => 'application/json', 'tmp_name' => __DIR__.'/test.json', 'error' => 0, 'size' => 1]);
 
         file_put_contents($_FILES['import']['tmp_name'], json_encode([
             ['key' => 'existing', 'value' => 'v', 'ttl' => 0],
@@ -144,7 +144,7 @@ final class HelpersTest extends TestCase {
 
     #[DataProvider('invalidImportProvider')]
     public function testImportInvalidFile(string $content, string $error): void {
-        $_FILES['import'] = ['name' => 'test.json', 'type' => 'application/json', 'tmp_name' => __DIR__.'/test.json', 'error' => 0, 'size' => 1];
+        Request::setFile('import', ['name' => 'test.json', 'type' => 'application/json', 'tmp_name' => __DIR__.'/test.json', 'error' => 0, 'size' => 1]);
 
         file_put_contents($_FILES['import']['tmp_name'], $content);
 
@@ -157,7 +157,7 @@ final class HelpersTest extends TestCase {
     }
 
     public function testImportWithoutFile(): void {
-        unset($_FILES['import']);
+        Request::unsetFile('import');
 
         $result = Helpers::import(static fn (): bool => false, static fn (): bool => true, true);
 
@@ -189,8 +189,8 @@ final class HelpersTest extends TestCase {
      */
     #[DataProvider('sortKeysProvider')]
     public function testSortKeys(string $sortdir, string $sortcol, array $keys, array $expected): void {
-        $_GET['sortdir'] = $sortdir;
-        $_GET['sortcol'] = $sortcol;
+        Request::setGet('sortdir', $sortdir);
+        Request::setGet('sortcol', $sortcol);
 
         $this->assertSame($expected, Helpers::sortKeys($keys));
     }
@@ -231,6 +231,35 @@ final class HelpersTest extends TestCase {
         ];
     }
 
+    /**
+     * @param array<int, array<string, mixed>> $keys
+     * @param array<int, array<string, mixed>> $expected
+     */
+    #[DataProvider('sortKeysProvider')]
+    public function testSortOrderMatchesSortKeys(string $sortdir, string $sortcol, array $keys, array $expected): void {
+        Request::setGet('sortdir', $sortdir);
+        Request::setGet('sortcol', $sortcol);
+
+        $order = Helpers::sortOrder(static fn (string $column): array => array_map(static fn (array $key): mixed => $key['info'][$column], $keys));
+
+        $this->assertSame($expected, $order === null ? $keys : array_map(static fn (int $i): array => $keys[$i], $order));
+    }
+
+    public function testSortOrderIsNaturalAndKeepsTies(): void {
+        Request::setGet('sortdir', 'desc');
+        Request::setGet('sortcol', 'name');
+
+        $values = ['b9', 'a', 'b10', 'b9'];
+        $keys = array_map(static fn (string $value): array => ['info' => ['name' => $value]], $values);
+        $expected = array_map(static fn (array $key): string => $key['info']['name'], Helpers::sortKeys($keys));
+
+        $order = Helpers::sortOrder(static fn (string $column): array => $values);
+
+        $this->assertSame([2, 0, 3, 1], $order);
+        $this->assertSame($expected, array_map(static fn (int $i): string => $values[$i], (array) $order));
+        $this->assertNull(Helpers::sortOrder(static fn (string $column): ?array => null));
+    }
+
     public function testAlertEscapesHtmlInMessage(): void {
         $alert = Helpers::alert('Key "<script>alert(1)</script>" has been deleted.', 'success');
 
@@ -245,9 +274,17 @@ final class HelpersTest extends TestCase {
         $this->assertStringContainsString('&lt;script&gt;', $panels);
     }
 
+    public function testPanelsCanCollapse(): void {
+        $panels = Helpers::panels([['title' => 'Memory', 'data' => ['Used' => '1MB']]]);
+
+        // Open by default, scripts.js closes them on a phone.
+        $this->assertStringContainsString('<details class="group/side" open data-side-panels>', $panels);
+        $this->assertStringContainsString('Memory', $panels);
+    }
+
     public function testSortKeysWithUnknownColumnKeepsOrder(): void {
-        $_GET['sortdir'] = 'asc';
-        $_GET['sortcol'] = 'missing';
+        Request::setGet('sortdir', 'asc');
+        Request::setGet('sortcol', 'missing');
 
         $keys = [['info' => ['column1' => 'b']], ['info' => ['column1' => 'a']]];
 
@@ -310,112 +347,41 @@ final class HelpersTest extends TestCase {
         $this->assertSame('test_name_22', Helpers::snakeCase('Test name (22)'));
     }
 
-    #[DataProvider('matchSearchPatternProvider')]
-    public function testMatchSearchPattern(bool $expected, string $key, string $pattern): void {
-        $this->assertSame($expected, Helpers::matchSearchPattern($key, $pattern));
+    public function testServerColor(): void {
+        $this->assertSame(Helpers::SERVER_COLORS['red'], Helpers::serverColor('Red'));
+        $this->assertSame('#abc', Helpers::serverColor('#ABC'));
+        $this->assertSame('#112233', Helpers::serverColor('#112233'));
+        $this->assertNull(Helpers::serverColor('#12'));
+        $this->assertNull(Helpers::serverColor('red;background:url(x)'));
+        $this->assertNull(Helpers::serverColor(null));
+        $this->assertNull(Helpers::serverColor(''));
     }
 
-    public static function matchSearchPatternProvider(): Iterator {
-        yield 'empty pattern matches all' => [true, 'user:123', ''];
-        yield 'asterisk matches all' => [true, 'user:123', '*'];
-        yield 'asterisk matches empty key' => [true, '', '*'];
-        yield 'substring match' => [true, 'user:123', 'user'];
-        yield 'substring match middle' => [true, 'user:123:active', '123'];
-        yield 'substring match case-insensitive' => [true, 'USER:123', 'user'];
-        yield 'substring no match' => [false, 'user:123', 'admin'];
-        yield 'empty key with substring pattern' => [false, '', 'user'];
-        yield 'asterisk prefix match' => [true, 'user:123', 'user:*'];
-        yield 'asterisk suffix match' => [true, 'user:123', '*:123'];
-        yield 'asterisk middle match' => [true, 'user:123:active', 'user:*:active'];
-        yield 'asterisk prefix no match' => [false, 'admin:123', 'user:*'];
-        yield 'asterisk anchors the whole key' => [false, 'xuser:123', 'user:*'];
-        yield 'multiple asterisks match' => [true, 'user:123:session:abc', 'user:*:session:*'];
-        yield 'asterisk case-insensitive' => [true, 'USER:123', 'user:*'];
-        yield 'percent prefix match' => [true, 'user:123', 'user:%'];
-        yield 'percent middle match' => [true, 'user:123:active', 'user:%:active'];
-        yield 'percent prefix no match' => [false, 'admin:123', 'user:%'];
-        yield 'asterisk and percent match' => [true, 'user:123:active', 'user:%:*'];
-        yield 'regex characters are literal' => [true, 'a.b(c):1', 'a.b(c):*'];
-        yield 'regex characters do not match others' => [false, 'axb(c):1', 'a.b(c):*'];
-        yield 'multiline key' => [true, "user:1\n2", 'user:*'];
+    protected function tearDown(): void {
+        parent::tearDown();
+
+        Request::unsetGet('ajax', 'view', 'key', 'namespaces');
     }
 
-    public function testNamespaceBatch(): void {
-        $keys = [
-            'user:1'          => 100,
-            'user:2'          => 100,
-            'user:1:settings' => 200,
-            'league:5'        => 50,
-            'solo'            => 50,
-            '7'               => 10, // Numeric keys become int array keys.
-        ];
+    public function testRouteRunsTheFirstMatchingRoute(): void {
+        Request::get([...$_GET, 'ajax' => '', 'view' => 'namespaces', 'namespaces' => 'user']);
 
-        $batch = Helpers::namespaceBatch($keys, '', ':');
-
-        $this->assertSame([2, 60, ['solo', '7']], $batch['direct']);
-        $this->assertSame([
-            ['user', 3, 400, 1, 2, ['1', '2']],
-            ['league', 1, 50, 0, 1, ['5']],
-        ], $batch['namespaces']);
+        $this->assertSame('namespaces', Helpers::route([
+            'panels'     => static fn (): string => 'panels',
+            'namespaces' => static fn (): string => 'namespaces',
+            'view'       => static fn (): string => 'view',
+        ]));
     }
 
-    public function testNamespaceBatchDirectKeys(): void {
-        $keys = [
-            'user:1'          => 100,
-            'user:1:settings' => 200,
-            'solo'            => 50,
-            '7'               => 10,
-        ];
+    public function testRouteNeedsAllJoinedParams(): void {
+        Request::get([...$_GET, 'ajax' => '', 'view' => 'namespaces']);
 
-        $this->assertSame([['solo', 50], ['7', 10]], Helpers::namespaceBatch($keys, '', ':')['keys']);
-        $this->assertSame([['solo', 50], ['7', 10]], Helpers::namespaceBatch($keys, '', ':', true)['keys']);
-        $this->assertSame([['1', 100]], Helpers::namespaceBatch(['user:1' => 100, 'user:1:settings' => 200], 'user', ':', true)['keys']);
+        $this->assertSame('', Helpers::route(['view,key' => static fn (): string => 'key']));
     }
 
-    public function testNamespaceBatchDirectKeysLimit(): void {
-        $keys = [];
+    public function testRouteWithJoinedParams(): void {
+        Request::get([...$_GET, 'ajax' => '', 'view' => 'key', 'key' => 'user:1']);
 
-        for ($i = 0; $i < Helpers::NAMESPACE_DIRECT_KEYS + 10; $i++) {
-            $keys['direct'.$i] = 1;
-        }
-
-        // Without the request for all of them, only the first NAMESPACE_DIRECT_KEYS are sent; the count stays exact.
-        $this->assertCount(Helpers::NAMESPACE_DIRECT_KEYS, Helpers::namespaceBatch($keys, '', ':')['keys']);
-        $this->assertCount(Helpers::NAMESPACE_DIRECT_KEYS + 10, Helpers::namespaceBatch($keys, '', ':', true)['keys']);
-        $this->assertSame(Helpers::NAMESPACE_DIRECT_KEYS + 10, Helpers::namespaceBatch($keys, '', ':')['direct'][0]);
-    }
-
-    public function testNamespaceBatchWithPrefix(): void {
-        $keys = [
-            'user:1'          => 100,
-            'user:1:settings' => 200,
-            'user:1:a:b'      => 10,
-        ];
-
-        $batch = Helpers::namespaceBatch($keys, 'user', ':');
-
-        $this->assertSame([1, 100, ['1']], $batch['direct']);
-        $this->assertSame([['1', 2, 210, 1, 1, ['settings']]], $batch['namespaces']);
-    }
-
-    public function testNamespaceBatchCapsTheKeyNames(): void {
-        $keys = [];
-
-        for ($i = 0; $i < 30; $i++) {
-            $keys['ns:'.$i] = 1;
-            $keys['direct'.$i] = 1;
-        }
-
-        $batch = Helpers::namespaceBatch($keys, '', ':');
-
-        // The counts are exact, only the names shown on hover are capped at 'nstitlekeys' (25).
-        $this->assertSame(30, $batch['direct'][0]);
-        $this->assertCount(25, $batch['direct'][2]);
-        $this->assertSame(30, $batch['namespaces'][0][4]);
-        $this->assertCount(25, $batch['namespaces'][0][5]);
-    }
-
-    public function testNamespaceBatchEmpty(): void {
-        $this->assertSame(['direct' => [0, 0, []], 'namespaces' => [], 'keys' => []], Helpers::namespaceBatch([], 'x', ':'));
+        $this->assertSame('key', Helpers::route(['view,key' => static fn (): string => 'key']));
     }
 }

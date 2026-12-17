@@ -21,6 +21,15 @@ use RobiNN\Pca\Value;
 
 trait RedisKeyView {
     /**
+     * Types the add form takes several items of at once.
+     *
+     * @var array<int, string>
+     */
+    private const MULTI_ITEM_TYPES = ['list', 'set', 'zset', 'hash', 'stream'];
+
+    private int $string_preview_bytes = 1_048_576;
+
+    /**
      * @throws Exception
      */
     private function viewKey(): string {
@@ -38,18 +47,21 @@ trait RedisKeyView {
 
         $this->deleteSubKeyAction($type, $key);
         $this->deleteKeyAction($key);
+        $this->copyKeyAction($key);
 
         $ttl = $this->redis->ttl($key);
 
         $this->exportKeyAction($key, $ttl);
 
-        $mode = Http::get('value_mode', Value::MODE_FORMATTED);
-        $mode = Value::isMode($mode) ? $mode : Value::MODE_FORMATTED;
+        $mode = Value::mode();
 
         $subsearch = (string) Http::get('subsearch', '');
 
-        $value = $this->getAllKeyValues($type, $key);
-        $view_data = is_array($value) ? $this->arrayViewData($key, $type, $value, $mode, $subsearch) : $this->stringViewData($value, $mode);
+        $view_data = match ($type) {
+            'list', 'zset', 'hash', 'set', 'stream', 'vectorset' => $this->collectionViewData($key, $type, $mode, $subsearch),
+            'string' => $this->stringPreviewData($key, $mode),
+            default => $this->stringViewData((string) $this->getAllKeyValues($type, $key), $mode),
+        };
 
         return $this->template->render('partials/view_key', [
             'key'             => $key,
@@ -62,6 +74,7 @@ trait RedisKeyView {
             'add_subkey_url'  => Http::queryString([], ['form' => 'new', 'key' => $key]),
             'edit_url'        => Http::queryString([], ['form' => 'edit', 'key' => $key]),
             'view_url'        => Http::queryString([], ['view' => 'key', 'key' => $key]),
+            'copy_supported'  => $this->isCommandSupported('COPY'),
             'export_url'      => Http::queryString(['view', 'p', 'key'], ['export' => 'key']),
             'types'           => $this->typesTplOptions(),
             'subsearch_value' => $subsearch,
@@ -86,16 +99,21 @@ trait RedisKeyView {
         }
 
         $subkey = match ($type) {
-            'set' => Http::post('member', 0),
+            'set' => Http::post('member', ''),
             'list' => Http::post('index', 0),
-            'zset' => Http::post('range', 0),
+            'zset' => Http::post('range', ''),
             'hash' => Http::post('hash_key', ''),
             'stream' => Http::post('stream_id', ''),
             'vectorset' => Http::post('element', ''),
             default => null,
         };
 
-        $this->deleteSubKey($type, $key, $subkey);
+        if (!$this->deleteSubKey($type, $key, $subkey, Http::post('checksum', ''))) {
+            Helpers::formError('The list changed since you opened it, another item is at that index now. Nothing was removed.');
+
+            return;
+        }
+
         Http::redirect(['key', 'view', 'p', 'subsearch']);
     }
 
@@ -117,6 +135,44 @@ trait RedisKeyView {
         Http::redirect();
     }
 
+    private function copyKeyAction(string $key): void {
+        if (!isset($_POST['copy_key'])) {
+            return;
+        }
+
+        if (!Csrf::validateToken(Http::post('csrf_token', ''))) {
+            Helpers::alert('Invalid CSRF token.', 'error');
+
+            return;
+        }
+
+        $target = (string) Http::post('copy_to', '');
+
+        if ($this->copyKey($key, $target)) {
+            Http::redirect([], ['view' => 'key', 'key' => $target]);
+        }
+    }
+
+    /**
+     * COPY with its TTL, never over an existing key.
+     */
+    public function copyKey(string $key, string $target): bool {
+        if ($target === '' || $target === $key) {
+            return Helpers::formError('Enter the name of the new key.');
+        }
+
+        try {
+            if (!$this->redis->copyKey($key, $target)) {
+                return Helpers::formError(Value::existsMessage($target));
+            }
+        } catch (Exception $e) {
+            return Helpers::formError(str_contains($e->getMessage(), 'CROSSSLOT') ?
+                'In a cluster both keys have to be in the same slot, give them the same hash tag, e.g. {user:1}:name.' : $e->getMessage());
+        }
+
+        return true;
+    }
+
     /**
      * @throws Exception
      */
@@ -133,39 +189,31 @@ trait RedisKeyView {
     }
 
     /**
-     * @param array<int|string, mixed> $value
-     *
      * @return array<string, mixed>
      *
      * @throws Exception
      */
-    private function arrayViewData(string $key, string $type, array $value, string $mode, string $subsearch): array {
-        $pairs = [];
-
-        foreach ($value as $item_key => $item_value) {
-            $pairs[] = [$item_key, $item_value];
-        }
-
-        $total_items = count($pairs);
-
-        if ($subsearch !== '') {
-            $pairs = $this->filterSubItems($pairs, $subsearch);
-        }
-
-        $paginator = new Paginator($pairs, [['view', 'key', 'pp', 'subsearch'], ['p' => '']]);
-        $paginated = $paginator->getPaginated();
+    private function collectionViewData(string $key, string $type, string $mode, string $subsearch): array {
+        ['offset' => $offset, 'per_page' => $per_page] = Paginator::current();
+        $page = $this->collectionPage($type, $key, $offset, $per_page, $subsearch);
+        $paginator = new Paginator($page['items'], [['view', 'key', 'pp', 'subsearch'], ['p' => '']], $page['matched']);
 
         return [
-            'value'       => $this->formatViewItems($key, $paginated, $type, $mode, $this->hashFieldTtls($key, $type, $paginated)),
-            'encode_fn'   => null,
-            'formatted'   => null,
-            'paginator'   => $paginator->render(),
-            'total_items' => $total_items,
+            'value'        => $this->formatViewItems($key, $page['items'], $type, $mode, $this->hashFieldTtls($key, $type, $page['items'])),
+            'encode_fn'    => null,
+            'formatted'    => null,
+            'paginator'    => $paginator->render(),
+            'total_items'  => $page['total'],
+            'value_notice' => $page['complete'] ? '' : sprintf(
+                'The search looked at the first %s of %s items, the rest were not searched.',
+                Format::number($page['searched']),
+                Format::number($page['total'])
+            ),
         ];
     }
 
     /**
-     * @param array<int, array{0: int|string, 1: mixed}> $items
+     * @param array<int, array{0: int|string, 1: mixed, 2: string}> $items
      *
      * @return array<string, int>
      *
@@ -181,6 +229,28 @@ trait RedisKeyView {
 
     /**
      * @return array<string, mixed>
+     *
+     * @throws Exception
+     */
+    private function stringPreviewData(string $key, string $mode): array {
+        $length = (int) $this->redis->strlen($key);
+
+        if ($length <= $this->string_preview_bytes) {
+            return $this->stringViewData((string) $this->redis->get($key), $mode);
+        }
+
+        $preview = (string) $this->redis->getRange($key, 0, $this->string_preview_bytes - 1);
+
+        // Saving a preview would cut off the rest.
+        return ['editable' => false, 'value_notice' => sprintf(
+                'Only the first %s of %s are shown, Export has the whole value.',
+                Format::bytes($this->string_preview_bytes),
+                Format::bytes($length)
+            )] + $this->stringViewData($preview, $mode);
+    }
+
+    /**
+     * @return array<string, mixed>
      */
     private function stringViewData(string $value, string $mode): array {
         [$formatted_value, $encode_fn, $is_formatted] = Value::format($value, $mode);
@@ -189,6 +259,7 @@ trait RedisKeyView {
             'value'       => $formatted_value,
             'encode_fn'   => $encode_fn,
             'formatted'   => $is_formatted,
+            'editable'    => Value::isEditable($value, $encode_fn),
             'paginator'   => '',
             'total_items' => 0,
         ];
@@ -197,8 +268,8 @@ trait RedisKeyView {
     /**
      * Format view array items.
      *
-     * @param array<int, array{0: int|string, 1: mixed}> $value_items
-     * @param array<string, int>                         $field_ttls
+     * @param array<int, array{0: int|string, 1: mixed, 2: string}> $value_items
+     * @param array<string, int>                                    $field_ttls
      *
      * @return array<int, mixed>
      *
@@ -207,7 +278,7 @@ trait RedisKeyView {
     private function formatViewItems(string $key, array $value_items, string $type, string $mode = Value::MODE_FORMATTED, array $field_ttls = []): array {
         $items = [];
 
-        foreach ($value_items as [$item_key, $item_value]) {
+        foreach ($value_items as [$item_key, $item_value, $label]) {
             if ($type === 'vectorset') {
                 $item_value = implode(', ', $this->redis->vectorEmbedding($key, (string) $item_key));
             }
@@ -227,9 +298,12 @@ trait RedisKeyView {
                 'value'     => $formatted_value,
                 'encode_fn' => $encode_fn,
                 'formatted' => $is_formatted,
+                'editable'  => Value::isEditable((string) $item_value, $encode_fn),
                 'size'      => strlen((string) $item_value),
                 'ttl'       => $field_ttls[$item_key] ?? null,
-                'sub_key'   => $type === 'zset' ? (string) $this->redis->zScore($key, $item_value) : $item_key,
+                'sub_key'   => $label,
+                // Detects a shifted list when deleting by index.
+                'checksum'  => $type === 'list' ? sha1((string) $item_value) : '',
             ];
         }
 
@@ -237,45 +311,28 @@ trait RedisKeyView {
     }
 
     /**
-     * @param array<int, array{0: int|string, 1: mixed}> $pairs
+     * False when the key was not saved, the form then keeps what was typed.
      *
-     * @return array<int, array{0: int|string, 1: mixed}>
-     *
-     * @throws JsonException
-     */
-    private function filterSubItems(array $pairs, string $search): array {
-        $search = mb_strtolower($search);
-
-        $filtered = array_filter($pairs, static function (array $pair) use ($search): bool {
-            [$item_key, $item_value] = $pair;
-
-            if (is_array($item_value)) {
-                $item_value = json_encode($item_value, JSON_THROW_ON_ERROR);
-            }
-
-            $haystack = $item_key.' '.(is_scalar($item_value) ? (string) $item_value : '');
-
-            return str_contains(mb_strtolower($haystack), $search);
-        });
-
-        return array_values($filtered);
-    }
-
-    /**
      * @throws Exception
      */
-    public function saveKey(): void {
+    public function saveKey(): bool {
         $key = Http::post('key', '');
         $value = Value::converter(Http::post('value', ''), Http::post('encoder', ''), 'save');
         $old_value = Http::post('old_value', '');
         $type = Http::post('rtype', '');
         $old_key = Http::post('old_key', '');
+        $checksum = Http::post('checksum', '');
 
-        if ($old_key !== '' && $old_key !== $key) { // @phpstan-ignore-line
-            $this->redis->rename($old_key, $key);
+        if ($checksum !== '' && $checksum !== $this->valueChecksum($old_key)) {
+            return Helpers::formError(Value::changedMessage());
         }
 
-        $this->store($type, $key, $value, $old_value, [
+        // New and renamed keys, RENAMENX also refuses a key created in the meantime.
+        if ($key !== $old_key && ($this->keyExists($key) || ($old_key !== '' && !in_array($this->redis->renameNx($old_key, $key), [true, 1], true)))) {
+            return Helpers::formError(Value::existsMessage($key));
+        }
+
+        $options = [
             'list_index' => $_POST['index'] ?? '',
             'zset_score' => (float) Http::post('score', '0'),
             'hash_key'   => Http::post('hash_key', ''),
@@ -283,9 +340,80 @@ trait RedisKeyView {
             'stream_id'  => Http::post('stream_id', '*'),
             'element'    => Http::post('element', ''),
             'ttl'        => Http::post('expire', 0),
-        ]);
+        ];
+
+        $items = [[$value, $old_value, $options]];
+
+        foreach (in_array($type, self::MULTI_ITEM_TYPES, true) ? $this->moreItems() : [] as $item) {
+            $items[] = [Value::converter($item['value'], Http::post('encoder', ''), 'save'), '', [
+                // An explicit index is for the first item, the others are appended.
+                'list_index' => $options['list_index'] === '-1' ? '-1' : '',
+                'zset_score' => (float) $item['score'],
+                'hash_key'   => $item['hash_key'],
+                'stream_id'  => $item['stream_id'] !== '' ? $item['stream_id'] : '*',
+            ] + $options];
+        }
+
+        // Prepended one by one, the items would end up in reverse.
+        if ($type === 'list' && $options['list_index'] === '-1') {
+            $items = array_reverse($items);
+        }
+
+        foreach ($items as [$item_value, $item_old_value, $item_options]) {
+            $this->store($type, $key, $item_value, $item_old_value, $item_options);
+        }
 
         Http::redirect([], ['view' => 'key', 'key' => $key]);
+
+        return true;
+    }
+
+    /**
+     * The items added below the first one, see dashboards/redis/more_item.twig.
+     *
+     * @return array<int, array{value: string, score: string, hash_key: string, stream_id: string}>
+     */
+    private function moreItems(): array {
+        $items = [];
+
+        foreach (is_array($_POST['more'] ?? null) ? $_POST['more'] : [] as $item) {
+            if (!is_array($item) || !is_string($item['value'] ?? null)) {
+                continue;
+            }
+
+            $field = static fn (string $name, string $default): string => is_string($item[$name] ?? null) ? $item[$name] : $default;
+
+            $items[] = [
+                'value'     => $item['value'],
+                'score'     => $field('score', '0'),
+                'hash_key'  => $field('hash_key', ''),
+                'stream_id' => $field('stream_id', '*'),
+            ];
+        }
+
+        return $items;
+    }
+
+    /**
+     * @throws Exception
+     */
+    private function keyExists(string $key): bool {
+        $exists = $this->redis->exists($key);
+
+        return is_int($exists) ? $exists > 0 : $exists === true;
+    }
+
+    /**
+     * Of the value the edit form shows (the element of a collection), '' when the key is gone.
+     *
+     * @throws Exception
+     */
+    private function valueChecksum(string $key): string {
+        if ($key === '' || !$this->keyExists($key)) {
+            return '';
+        }
+
+        return Value::checksum($this->getKeyValue($this->redis->getKeyType($key), $key)[0]);
     }
 
     /**
@@ -294,7 +422,7 @@ trait RedisKeyView {
      * @throws Exception
      */
     private function form(): string {
-        $key = (string) Http::get('key', Http::post('key', ''), true);
+        $old_key = (string) Http::get('key', '', true);
         $type = Http::post('rtype', 'string');
         $index = $_POST['index'] ?? '';
         $score = (float) Http::post('score', '0');
@@ -303,37 +431,62 @@ trait RedisKeyView {
         $encoder = Http::get('encoder', 'none');
         $value = Http::post('value', '');
         $stream_id = Http::post('stream_id', '*');
+        $checksum = '';
+        $current = null;
+
+        // A refused save shows the form again with what was typed.
+        $refused = false;
 
         if (isset($_POST['submit'])) {
             if (Csrf::validateToken(Http::post('csrf_token', ''))) {
-                $this->saveKey();
+                $refused = !$this->saveKey();
             } else {
                 Helpers::alert('Invalid CSRF token.', 'error');
+                $refused = true;
             }
         }
+
+        $key = $refused || $old_key === '' ? Http::post('key', '') : $old_key;
 
         // edit|subkeys
-        if (isset($_GET['key']) && $this->redis->exists($key)) {
+        if ($old_key !== '' && $this->keyExists($old_key)) {
             try {
-                $type = $this->redis->getKeyType($key);
+                $current_type = $this->redis->getKeyType($old_key);
             } catch (DashboardException $e) {
                 Helpers::alert($e->getMessage(), 'error');
-                $type = 'unknown';
+                $current_type = 'unknown';
             }
 
-            $expire = $this->redis->ttl($key);
+            if (!$refused) {
+                $type = $current_type;
+                $expire = $this->redis->ttl($old_key);
+            }
+
+            if ($_GET['form'] === 'edit') {
+                $current = $this->getKeyValue($current_type, $old_key);
+                $checksum = Value::checksum($current[0]);
+
+                if (!$refused) {
+                    [$value, $index, $score, $hash_key, $stream_id] = $current;
+                }
+            }
         }
 
-        if (isset($_GET['key']) && $_GET['form'] === 'edit' && $this->redis->exists($key)) {
-            [$value, $index, $score, $hash_key, $stream_id] = $this->getKeyValue($type, $key);
+        $old_value = $current !== null ? Value::converter((string) $current[0], $encoder, 'view') : $value;
+        $value = $refused ? $value : Value::converter($value, $encoder, 'view'); // What was typed is decoded already.
+
+        if (!Value::isEditable($value)) {
+            return $this->template->render('components/alert', ['message' => Value::binaryMessage(), 'alert_color' => 'error', 'inline' => true]);
         }
 
-        $value = Value::converter($value, $encoder, 'view');
         $hash_ttl_supported = $this->isCommandSupported('HTTL');
 
         return $this->template->render('dashboards/redis/form', [
             'key'                => $key,
+            'old_key'            => $old_key,
             'value'              => $value,
+            'old_value'          => $old_value,
+            'checksum'           => $checksum,
             'types'              => $this->getAllTypes(),
             'type'               => $type,
             'index'              => $index,
@@ -345,7 +498,9 @@ trait RedisKeyView {
             'encoders'           => Config::getEncoders(),
             'encoder'            => $encoder,
             'stream_id'          => $stream_id,
-            'element'            => (string) Http::get('element', Http::post('element', '')),
+            'element'            => (string) Http::get('element', Http::post('element', ''), true),
+            'multi_item_types'   => $_GET['form'] === 'edit' ? [] : self::MULTI_ITEM_TYPES,
+            'more_items'         => $refused ? $this->moreItems() : [],
         ]);
     }
 

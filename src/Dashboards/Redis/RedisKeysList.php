@@ -10,30 +10,328 @@ namespace RobiNN\Pca\Dashboards\Redis;
 
 use Exception;
 use RobiNN\Pca\Config;
+use RobiNN\Pca\Format;
 use RobiNN\Pca\Helpers;
-use RobiNN\Pca\Http;
+use RobiNN\Pca\KeyFilters;
+use RobiNN\Pca\KeyNamespaces;
 
 trait RedisKeysList {
+    private ?string $filter_error = null;
+
     /**
-     * @param bool $all Ignore the scan limit (export must not be truncated).
+     * With SCAN, the list stops at the scan size, so it can show only the first matches.
+     */
+    private bool $scan_partial = false;
+
+    /**
+     * Keys per namespace view request, it also stops after ~0.5 s.
+     */
+    private int $namespace_batch = 100_000;
+
+    /**
+     * COUNT of one SCAN call, small enough to block the server only for a few milliseconds.
+     */
+    private int $scan_count = 5000;
+
+    /**
+     * The search and filters from the URL.
+     */
+    public function keyFilters(): KeyFilters {
+        $types = ['string', 'hash', 'list', 'set', 'zset', 'stream', 'json', 'vectorset'];
+
+        return new KeyFilters(['type', 'noexp', 'expin', 'minsize', 'maxsize'], array_combine($types, $types));
+    }
+
+    /**
+     * @param bool $all Ignore the scan limit (export and deleting the matching keys must not be truncated).
      *
      * @return array<int, string>
      *
      * @throws Exception
      */
     public function getAllKeys(bool $all = false): array {
-        $search = (string) Http::get('s', '', true);
+        $filters = $this->keyFilters();
+        $search = $filters->values['s'];
         $this->template->addGlobal('search_value', $search);
 
-        $filter = $this->searchPattern($search);
-        $scansize = Config::get('redisoptions.scansize');
-        $scan_threshold = Config::get('redisoptions.scanthreshold', 100_000);
+        $pattern = $this->searchGlob($filters);
+        $matcher = $filters->values['match'] === 'regex' ? $filters->matcher() : null;
+        $this->filter_error = $filters->error;
+        $this->scan_partial = false;
 
-        if ($scansize !== null || $this->redis->databaseSize() > $scan_threshold || !$this->isCommandSupported('KEYS')) {
-            return $this->redis->scanKeys($filter, (int) ($scansize ?? 1000), $all ? PHP_INT_MAX : null);
+        if (!$this->usesScan()) {
+            return $this->filterKeys($this->redis->keys($pattern), $matcher, $filters);
         }
 
-        return $this->redis->keys($filter);
+        $scansize = (int) (Config::get('redisoptions.scansize') ?? 1000);
+        $limit = $all ? PHP_INT_MAX : $scansize;
+        $count = max(1, min($scansize, $this->scan_count));
+
+        if ($matcher === null && !$filters->active()) {
+            $keys = $this->redis->scanKeys($pattern, $count, $limit);
+            $this->scan_partial = count($keys) >= $limit;
+
+            return $keys;
+        }
+
+        // The filters are applied to each batch, so the limit counts matching keys, not scanned ones.
+        $keys = [];
+        $scan_type = $this->scanType($filters->values['type']);
+        // SCAN TYPE already filtered, a cluster ignores TYPE, so its keys are still checked.
+        $type_only = $scan_type !== null && !$this->is_cluster && $filters->onlyType();
+
+        foreach ($this->redis->scanBatches($pattern, $count, $scan_type) as $batch) {
+            if ($type_only) {
+                array_push($keys, ...($matcher !== null ? array_filter($batch, $matcher) : $batch));
+            } else {
+                array_push($keys, ...$this->filterKeys($batch, $matcher, $filters));
+            }
+
+            if (count($keys) >= $limit) {
+                $this->scan_partial = true;
+
+                return array_slice($keys, 0, $limit);
+            }
+        }
+
+        return $keys;
+    }
+
+    /**
+     * @param array<int, string> $keys
+     *
+     * @return array<int, string>
+     *
+     * @throws Exception
+     */
+    private function filterKeys(array $keys, ?callable $matcher, KeyFilters $filters): array {
+        if ($matcher !== null) {
+            $keys = array_values(array_filter($keys, $matcher));
+        }
+
+        if ($keys === [] || !$filters->active()) {
+            return $keys;
+        }
+
+        // Key info in chunks, so only the matching keys stay in memory.
+        $matching = [];
+
+        foreach (array_chunk($keys, 1000) as $chunk) {
+            $meta = $this->redis->pipelineKeys($chunk);
+
+            foreach ($chunk as $key) {
+                if ($this->metaMatches($meta[$key] ?? null, $filters)) {
+                    $matching[] = $key;
+                }
+            }
+        }
+
+        return $matching;
+    }
+
+    /**
+     * @param array<string, mixed>|null $info One key of pipeline(), null or TTL -2 when the key was removed since it was listed.
+     */
+    private function metaMatches(?array $info, KeyFilters $filters): bool {
+        if ($info === null || (int) $info['ttl'] === -2) {
+            return false;
+        }
+
+        return !$filters->active() || $filters->matches([
+                'ttl'  => (int) $info['ttl'],
+                'type' => (string) $info['type'],
+                'size' => (int) $info['size'],
+            ]);
+    }
+
+    /**
+     * A regex is matched in PHP, Redis patterns are globs.
+     */
+    private function searchGlob(KeyFilters $filters): string {
+        $search = $filters->values['s'];
+
+        return match ($filters->values['match']) {
+            'prefix' => $search === '' ? '*' : $this->escapeGlob($search).'*',
+            'regex' => '*',
+            default => $this->searchPattern($search),
+        };
+    }
+
+    /**
+     * Keys inside the prefix that match the search, the other filters are left to namespaceSizes().
+     *
+     * @return array{cursor: string, scanned: int, keys: array<int, string>}
+     *
+     * @throws Exception
+     */
+    private function namespaceKeys(string $prefix, string $cursor): array {
+        $filters = $this->keyFilters();
+        $separator = (string) ($this->servers[$this->current_server]['separator'] ?? ':');
+        $glob = $this->searchGlob($filters);
+        $matchers = $filters->values['match'] === 'regex' ? [$filters->matcher()] : [];
+
+        if ($prefix === '') {
+            $pattern = $glob;
+        } else {
+            $pattern = KeyNamespaces::glob($prefix, $separator);
+
+            if ($glob !== '*') {
+                $matchers[] = static fn (string $key): bool => fnmatch($glob, $key);
+            }
+        }
+
+        if (!$this->usesScan()) {
+            $keys = $this->redis->keys($pattern);
+            $next = '0';
+        } else {
+            $deadline = hrtime(true) + 500_000_000;
+            $keys = [];
+            $next = '0';
+
+            foreach ($this->redis->scanBatches($pattern, min($this->scan_count, $this->namespace_batch), $this->scanType($filters->values['type']), $cursor) as $batch_cursor => $batch) {
+                $next = $batch_cursor; // where the next request continues
+                array_push($keys, ...$batch);
+
+                if (count($keys) >= $this->namespace_batch || hrtime(true) >= $deadline) {
+                    break;
+                }
+            }
+        }
+
+        $scanned = count($keys);
+
+        foreach (array_filter($matchers) as $matcher) {
+            $keys = array_values(array_filter($keys, $matcher));
+        }
+
+        return ['cursor' => $next, 'scanned' => $scanned, 'keys' => $keys];
+    }
+
+    /**
+     * Sizes of the keys that pass the filters, without filters MEMORY USAGE is enough.
+     *
+     * @param array<int, string> $keys
+     *
+     * @return array<int|string, int>
+     *
+     * @throws Exception
+     */
+    private function namespaceSizes(array $keys, KeyFilters $filters): array {
+        $sizes = [];
+
+        if ($keys === []) {
+            return [];
+        }
+
+        if (!$filters->active() && $this->isCommandSupported('MEMORY')) {
+            foreach (array_chunk($keys, 1000) as $chunk) {
+                $sizes += $this->redis->memoryUsage($chunk);
+            }
+
+            return $sizes;
+        }
+
+        foreach ($this->pipeline($keys) as $key => $info) {
+            if ($this->metaMatches($info, $filters)) {
+                $sizes[$key] = (int) $info['size'];
+            }
+        }
+
+        return $sizes;
+    }
+
+    /**
+     * @return array<string, mixed>
+     *
+     * @throws Exception
+     */
+    public function namespaceStep(string $prefix, string $cursor, int $keys_limit): array {
+        $result = $this->namespaceKeys($prefix, $cursor);
+        $separator = (string) ($this->servers[$this->current_server]['separator'] ?? ':');
+        $sizes = $this->namespaceSizes($result['keys'], $this->keyFilters());
+
+        return ['cursor' => $result['cursor'], 'scanned' => $result['scanned']] + KeyNamespaces::group($sizes, $prefix, $separator, $keys_limit);
+    }
+
+    /**
+     * One request of deleting a namespace, with the search and filters of the view.
+     *
+     * @return array{cursor: string, deleted: int}
+     *
+     * @throws Exception
+     */
+    private function deleteNamespaceStep(string $namespace, string $cursor): array {
+        $result = $this->namespaceKeys($namespace, $cursor);
+        $filters = $this->keyFilters();
+        $keys = $filters->active() ? array_map(strval(...), array_keys($this->namespaceSizes($result['keys'], $filters))) : $result['keys'];
+        $deleted = 0;
+
+        // Cluster keys can live in different slots.
+        foreach (array_chunk($keys, $this->is_cluster ? 1 : 500) as $chunk) {
+            $deleted += (int) $this->redis->del(...$chunk);
+        }
+
+        return ['cursor' => $result['cursor'], 'deleted' => $deleted];
+    }
+
+    /**
+     * @throws Exception
+     */
+    private function usesScan(): bool {
+        $scan_threshold = Config::get('redisoptions.scanthreshold', 100_000);
+
+        return Config::get('redisoptions.scansize') !== null || $this->redis->databaseSize() > $scan_threshold || !$this->isCommandSupported('KEYS');
+    }
+
+    /**
+     * The type for SCAN TYPE (Redis >= 6.0), the filter checks it again, a cluster ignores it.
+     */
+    private function scanType(string $type): ?string {
+        if ($type === '') {
+            return null;
+        }
+
+        try {
+            $version = (string) ($this->redis->getInfo('server')['redis_version'] ?? '0');
+        } catch (Exception) {
+            return null;
+        }
+
+        if (version_compare($version, '6.0.0', '<')) {
+            return null;
+        }
+
+        return $type === 'json' ? 'ReJSON-RL' : $type;
+    }
+
+    private function escapeGlob(string $value): string {
+        return preg_replace('/([*?\[\]\\\\])/', '\\\\$1', $value);
+    }
+
+    /**
+     * Delete every key that matches the search and filters.
+     *
+     * @throws Exception
+     */
+    private function deleteMatchingKeys(): string {
+        if (!$this->keyFilters()->narrowed()) {
+            return Helpers::alert('Set a search or a filter first, use "Delete all" to remove every key.', 'error');
+        }
+
+        $keys = $this->getAllKeys(true);
+
+        if ($this->filter_error !== null) {
+            return Helpers::alert($this->filter_error, 'error');
+        }
+
+        // One key per call, several keys of a cluster can live in different slots.
+        foreach ($keys as $key) {
+            $this->redis->del($key);
+        }
+
+        $count = count($keys);
+
+        return Helpers::alert(sprintf('%s matching %s been deleted.', Format::number($count), $count === 1 ? 'key has' : 'keys have'), 'success');
     }
 
     private function searchPattern(string $search): string {
@@ -58,16 +356,17 @@ trait RedisKeysList {
 
     /**
      * @param array<int|string, mixed> $keys
+     * @param bool                     $access Also read the LFU counter and the idle time, see pipelineKeys().
      *
      * @return array<int|string, mixed>
      *
      * @throws Exception
      */
-    private function pipeline(array $keys): array {
+    private function pipeline(array $keys, bool $access = false): array {
         $data = [];
 
         foreach (array_chunk(array_values($keys), 1000) as $chunk) {
-            $data += $this->redis->pipelineKeys($chunk);
+            $data += $this->redis->pipelineKeys($chunk, $access);
         }
 
         return $data;
@@ -136,93 +435,5 @@ trait RedisKeysList {
         }
 
         return Helpers::keysTree($keys, $separator);
-    }
-
-    /**
-     * The keys of one request of the namespace view (or of a namespace delete), from a cursor.
-     *
-     * A small database is read with one KEYS call, like getAllKeys(). A big one is read with SCAN, 1000 keys per call,
-     * for at most ~0.5 s or 20 000 keys: Redis is never blocked for long and one request never holds all the keys.
-     * The browser sends the returned cursor back until it is '0'.
-     *
-     * @return array{0: string, 1: array<int, string>} [next cursor, keys]
-     *
-     * @throws Exception
-     */
-    private function keysStep(string $pattern, string $cursor): array {
-        $scan_threshold = Config::get('redisoptions.scanthreshold', 100_000);
-
-        if ($cursor === '0' && Config::get('redisoptions.scansize') === null && $this->redis->databaseSize() <= $scan_threshold && $this->isCommandSupported('KEYS')) {
-            return ['0', $this->redis->keys($pattern)];
-        }
-
-        $deadline = hrtime(true) + 500_000_000;
-        $keys = [];
-
-        do {
-            [$cursor, $batch] = $this->redis->scanStep($pattern, 1000, $cursor);
-            array_push($keys, ...$batch);
-        } while ($cursor !== '0' && count($keys) < 20_000 && hrtime(true) < $deadline);
-
-        return [$cursor, $keys];
-    }
-
-    /**
-     * Glob pattern for all the keys inside a namespace (the namespace itself is matched literally).
-     */
-    private function namespacePattern(string $namespace): string {
-        $separator = $this->servers[$this->current_server]['separator'] ?? ':';
-
-        return addcslashes($namespace.$separator, '*?[]\\').'*';
-    }
-
-    /**
-     * One request of the namespace view: the keys from the cursor, grouped by the next level below the prefix.
-     *
-     * @return array<string, mixed>
-     *
-     * @throws Exception
-     */
-    public function keysNamespaceStep(string $prefix, string $cursor): array {
-        $separator = $this->servers[$this->current_server]['separator'] ?? ':';
-
-        $search = $this->searchPattern((string) Http::get('s', '', true));
-
-        // At the top level the search pattern selects the keys, inside a namespace the prefix does and the search
-        // filters them, so the levels add up to the top level.
-        [$next, $keys] = $this->keysStep($prefix === '' ? $search : $this->namespacePattern($prefix), $cursor);
-        $scanned = count($keys);
-
-        if ($prefix !== '' && $search !== '*') {
-            $keys = array_values(array_filter($keys, static fn (string $key): bool => fnmatch($search, $key)));
-        }
-
-        $sizes = [];
-
-        foreach ($this->pipeline($keys) as $key => $info) {
-            $sizes[$key] = (int) ($info['size'] ?? 0);
-        }
-
-        return ['cursor' => $next, 'scanned' => $scanned] + Helpers::namespaceBatch($sizes, $prefix, $separator, Http::get('nsdirect', 0) === 1);
-    }
-
-    /**
-     * One request of a namespace delete (UNLINK frees the memory in the background).
-     *
-     * @return array{cursor: string, deleted: int}
-     *
-     * @throws Exception
-     */
-    private function deleteNamespaceStep(string $namespace, string $cursor): array {
-        [$next, $keys] = $this->keysStep($this->namespacePattern($namespace), $cursor);
-        $deleted = 0;
-
-        // In a cluster the keys can be in different slots, so they are removed one by one.
-        foreach (array_chunk($keys, $this->is_cluster ? 1 : 1000) as $chunk) {
-            $result = $this->redis->unlink($chunk);
-            $deleted += is_int($result) ? $result : 0;
-        }
-
-        return ['cursor' => $next, 'deleted' => $deleted];
     }
 }

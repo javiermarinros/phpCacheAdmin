@@ -25,8 +25,7 @@ class Auth {
     private const TOKEN_PLACEHOLDER = 'your-secret-token';
 
     /**
-     * A password hash to verify against when the user does not exist, so a wrong name costs the same as a wrong password.
-     * Without it, the response time tells the two apart.
+     * Verified for unknown users, so a wrong name takes as long as a wrong password.
      */
     private const DUMMY_HASH = '$2y$12$q2ryraE6O/s5PROCABktIuO2TE5Dwk8SlYI3EY6xy6kha1uv0Od4K';
 
@@ -55,11 +54,11 @@ class Auth {
     }
 
     public static function showWarning(): bool {
-        return !self::isEnabled() && (bool) Config::get('authwarning', true);
+        return !self::isEnabled() && Config::get('authwarning', true);
     }
 
     /**
-     * The name the current session is logged in with, so the header can show whose session it is.
+     * The username of the current session.
      */
     public static function user(): ?string {
         $user = $_SESSION['pca_auth_user'] ?? null;
@@ -283,22 +282,19 @@ class Auth {
      * @param array<array-key, scalar> $users
      */
     public static function validate(array $users, ?string $user, ?string $password): bool {
-        if ($user === null || $password === null || !isset($users[$user])) {
-            password_verify((string) $password, self::DUMMY_HASH);
+        $stored = $user !== null && isset($users[$user]) ? (string) $users[$user] : null;
 
+        // Passwords can be stored as password_hash() hashes instead of plaintext.
+        $hashed = $stored !== null && password_get_info($stored)['algo'] !== null;
+
+        // Always one password_verify(), so an unknown user or a plaintext password takes as long as a hashed one.
+        $verified = password_verify((string) $password, $hashed ? $stored : self::DUMMY_HASH);
+
+        if ($stored === null || $password === null) {
             return false;
         }
 
-        $stored = (string) $users[$user];
-
-        // Passwords can be stored as password_hash() hashes instead of plaintext.
-        if (password_get_info($stored)['algo'] !== null) {
-            return password_verify($password, $stored);
-        }
-
-        password_verify($password, self::DUMMY_HASH); // Keeps the plaintext path as slow as the hashed one.
-
-        return hash_equals($stored, $password);
+        return $hashed ? $verified : hash_equals($stored, $password);
     }
 
     /**

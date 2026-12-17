@@ -132,13 +132,12 @@ class RedisCluster extends \RedisCluster implements RedisCompatibilityInterface 
         foreach ($this->nodes as $node) {
             $iterator = null;
 
+            // Whole batches, cheaper than a count() per key.
             while (false !== ($scan = $this->scan($iterator, $node, $pattern, $count))) {
-                foreach ($scan as $key) {
-                    $keys[] = $key;
+                array_push($keys, ...$scan);
 
-                    if (count($keys) >= $limit) {
-                        return $keys;
-                    }
+                if (count($keys) >= $limit) {
+                    return array_slice($keys, 0, $limit);
                 }
             }
         }
@@ -146,38 +145,80 @@ class RedisCluster extends \RedisCluster implements RedisCompatibilityInterface 
         return $keys;
     }
 
+    public function noTouch(): void {
+        foreach ($this->nodes as $node) {
+            try {
+                $this->rawcommand($node, 'CLIENT', 'NO-TOUCH', 'ON');
+            } catch (RedisClusterException) {
+                // Older than 7.2.
+            }
+        }
+
+        $this->clearLastError();
+    }
+
     /**
-     * The cursor is "node index:node cursor", the masters are scanned one after another.
+     * The type is not passed on, phpredis does not support it for a cluster node.
      *
-     * @return array{0: string, 1: array<int, string>}
+     * @return iterable<string, array<int, string>>
      *
      * @throws RedisClusterException
      */
-    public function scanStep(string $pattern, int $count, string $cursor): array {
+    public function scanBatches(string $pattern, int $count, ?string $type = null, string $cursor = '0'): iterable {
         $nodes = array_values($this->nodes);
-        [$index, $node_cursor] = str_contains($cursor, ':') ? explode(':', $cursor, 2) : [0, $cursor];
-        $index = (int) $index;
+        $node_count = count($nodes);
+        [$first, $node_cursor] = $this->splitClusterCursor($cursor);
 
-        if (!isset($nodes[$index])) {
-            return ['0', []];
+        for ($index = $first; $index < $node_count; $index++) {
+            // null starts a node, 0 means it is done.
+            $iterator = $index === $first && $node_cursor !== '0' ? (int) $node_cursor : null;
+
+            while (false !== ($scan = $this->scan($iterator, $nodes[$index], $pattern, $count))) {
+                yield $this->clusterCursor($index, (string) $iterator, $node_count) => array_map(strval(...), $scan);
+            }
         }
+    }
 
-        $iterator = $node_cursor === '0' ? null : (int) $node_cursor;
-        $keys = $this->scan($iterator, $nodes[$index], $pattern, $count);
-        $keys = is_array($keys) ? $keys : [];
+    /**
+     * @return iterable<int, array<int|string, string>>
+     *
+     * @throws RedisClusterException
+     */
+    public function collectionScan(string $type, string $key, int $count): iterable {
+        $iterator = null;
 
-        if ((int) ($iterator ?? 0) !== 0) {
-            return [$index.':'.$iterator, $keys];
-        }
+        do {
+            $batch = $type === 'hash' ? $this->hscan($key, $iterator, null, $count) : $this->sscan($key, $iterator, null, $count);
 
-        return [isset($nodes[$index + 1]) ? ($index + 1).':0' : '0', $keys];
+            if (is_array($batch) && $batch !== []) {
+                yield $batch;
+            }
+        } while ($batch !== false && $iterator !== null && (string) $iterator !== '0');
     }
 
     /**
      * @throws RedisClusterException
      */
-    public function listRem(string $key, string $value, int $count): int {
-        return $this->lrem($key, $value, $count);
+    public function listRemoveIndex(string $key, int $index, string $sha1 = ''): int {
+        [$script, $args] = $this->listRemoveScript($index, $sha1);
+
+        return (int) $this->eval($script, [$key, ...$args], 1);
+    }
+
+    /**
+     * Raw, phpredis has copy() only since 6.0.
+     *
+     * @throws RedisClusterException
+     */
+    public function copyKey(string $key, string $target): bool {
+        $this->clearLastError();
+        $reply = $this->rawcommand($key, 'COPY', $key, $target);
+
+        if ($reply === false && ($error = $this->getLastError()) !== null) {
+            throw new RedisClusterException($error);
+        }
+
+        return (int) $reply === 1;
     }
 
     /**
@@ -297,26 +338,34 @@ class RedisCluster extends \RedisCluster implements RedisCompatibilityInterface 
     /**
      * @param array<int, string> $keys
      *
+     * @return array<int|string, int>
+     *
+     * @throws RedisClusterException
+     */
+    public function memoryUsage(array $keys): array {
+        return $this->existingSizes($this->pipelineKeys($keys));
+    }
+
+    /**
+     * @param array<int, string> $keys
+     *
      * @return array<string, mixed>
      *
      * @throws RedisClusterException
      */
     public function pipelineKeys(array $keys, bool $access = false): array {
-        $lua_script = file_get_contents(__DIR__.'/../get_key_info.lua');
+        // Every master needs the script, the key can live on any of them.
+        $script_sha = $this->keyInfoSha(function (string $script): ?string {
+            $sha = null;
 
-        if ($lua_script === false) {
-            return [];
-        }
-
-        foreach ($this->nodes as $master) {
-            $sha = $this->script($master, 'load', $lua_script);
-
-            if ($sha) {
-                $script_sha = $sha;
+            foreach ($this->nodes as $master) {
+                $sha = $this->script($master, 'load', $script) ?: $sha;
             }
-        }
 
-        if (empty($script_sha)) {
+            return $sha;
+        });
+
+        if ($script_sha === null) {
             return [];
         }
 
@@ -621,8 +670,8 @@ class RedisCluster extends \RedisCluster implements RedisCompatibilityInterface 
     /**
      * @throws RedisClusterException
      */
-    public function jsonSet(string $key, mixed $value): bool {
-        $raw = $this->rawcommand($key, 'JSON.SET', $key, '$', $value);
+    public function jsonSet(string $key, mixed $path): bool {
+        $raw = $this->rawcommand($key, 'JSON.SET', $key, '$', $path);
 
         return $raw === true || $raw === 'OK';
     }

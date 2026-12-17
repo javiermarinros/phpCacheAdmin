@@ -12,12 +12,15 @@ use RobiNN\Pca\Csrf;
 use RobiNN\Pca\Dashboards\DashboardException;
 use RobiNN\Pca\Dashboards\DashboardInterface;
 use RobiNN\Pca\Dashboards\RemoteServersTrait;
+use RobiNN\Pca\Dashboards\TabsTrait;
 use RobiNN\Pca\Helpers;
 use RobiNN\Pca\Http;
+use RobiNN\Pca\KeyNamespaces;
 use RobiNN\Pca\Template;
 
 class APCuDashboard implements DashboardInterface {
     use APCuTrait;
+    use TabsTrait;
     use RemoteServersTrait;
 
     public function __construct(private readonly Template $template) {
@@ -52,44 +55,40 @@ class APCuDashboard implements DashboardInterface {
     }
 
     public function ajax(): string {
-        if (isset($_GET['panels'])) {
-            try {
-                $this->loadRemote('apcu');
-            } catch (DashboardException $e) {
-                return Helpers::getPanelsJson(['error' => $e->getMessage()]);
-            }
+        // The namespaces go before the key view, ajax() also gets the view=namespaces of the page URL.
+        return Helpers::route([
+            'panels'          => function (): string {
+                try {
+                    $this->loadRemote('apcu');
+                } catch (DashboardException $e) {
+                    return Helpers::getPanelsJson(['error' => $e->getMessage()]);
+                }
 
-            return Helpers::getPanelsJson($this->getPanelsData());
-        }
+                return Helpers::getPanelsJson($this->getPanelsData());
+            },
+            'namespaces'      => function (): string {
+                $prefix = (string) Http::get('namespaces', '', true);
 
-        // pca-remote.php never returns the values.
-        if ((isset($_GET['view']) || isset($_GET['deleteall']) || isset($_GET['delete'])) && $this->isRemote()) {
-            return $this->remoteActionError();
-        }
+                try {
+                    $this->loadRemote('apcu', ['keys'], $this->namespaceRemoteParams($prefix));
+                } catch (DashboardException $e) {
+                    return KeyNamespaces::error($e->getMessage());
+                }
 
-        if (isset($_GET['view'], $_GET['key'])) {
-            return $this->viewKey();
-        }
-
-        if (isset($_GET['deleteall'])) {
-            if (!Csrf::validateToken(Http::post('csrf_token', ''))) {
-                return Helpers::alert('Invalid CSRF token.', 'error');
-            }
-
-            if (apcu_clear_cache()) {
-                return Helpers::alert('Cache has been cleaned.', 'success');
-            }
-        }
-
-        if (isset($_GET['delete'])) {
-            if (!Csrf::validateToken(Http::post('csrf_token', ''))) {
-                return Helpers::alert('Invalid CSRF token.', 'error');
-            }
-
-            return Helpers::deleteKey(static fn (string $key): bool => apcu_delete($key));
-        }
-
-        return '';
+                return KeyNamespaces::json($this->namespaceStep($prefix, KeyNamespaces::keysLimit()));
+            },
+            'deletenamespace' => fn (): string => $this->isRemote()
+                ? KeyNamespaces::error('A remote server can only be monitored.')
+                : KeyNamespaces::delete($this->deleteNamespaceStep(...)),
+            // pca-remote.php never returns the values.
+            'view,key'        => fn (): string => $this->localOnly($this->viewKey(...)),
+            'deleteall'       => fn (): string => $this->localOnly(fn (): string => Csrf::protect(
+                static fn (): string => apcu_clear_cache() ? Helpers::alert('Cache has been cleaned.', 'success') : ''
+            )),
+            'delete'          => fn (): string => $this->localOnly(fn (): string => Csrf::protect(
+                static fn (): string => Helpers::deleteKey(static fn (string $key): bool => apcu_delete($key))
+            )),
+        ]);
     }
 
     public function dashboard(): string {
@@ -104,20 +103,6 @@ class APCuDashboard implements DashboardInterface {
         $this->template->addGlobal('ajax_panels', true);
         $this->template->addGlobal('side', Helpers::panels($this->getPanelsData()));
 
-        $tabs = $this->template->render('components/tabs', ['links' => $this->tabs, 'main' => true,]);
-
-        if ($this->isRemote()) {
-            return $tabs.$this->mainDashboard(); // pca-remote.php never returns the values, so there is no key view or form.
-        }
-
-        if (isset($_GET['view'], $_GET['key'])) {
-            return $tabs.$this->viewKey();
-        }
-
-        if (isset($_GET['form'])) {
-            return $tabs.$this->form();
-        }
-
-        return $tabs.$this->mainDashboard();
+        return $this->renderTabs().$this->mainDashboard();
     }
 }

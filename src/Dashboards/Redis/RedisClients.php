@@ -49,7 +49,13 @@ trait RedisClients {
         // Idle first, those are the ones worth looking at.
         usort($clients, static fn (array $a, array $b): int => $b['idle'] <=> $a['idle']);
 
-        return ['clients' => $clients, 'is_cluster' => $this->is_cluster];
+        $flags = [];
+
+        foreach (array_merge(...array_column($clients, 'flags')) as $flag) {
+            $flags[$flag] = ($flags[$flag] ?? 0) + 1;
+        }
+
+        return ['clients' => $clients, 'flags' => $flags, 'is_cluster' => $this->is_cluster];
     }
 
     /**
@@ -75,7 +81,7 @@ trait RedisClients {
     }
 
     /**
-     * The fields differ between Redis versions, so anything missing is left out rather than guessed.
+     * Fields differ between Redis versions, missing ones are left out.
      *
      * @param array<string, mixed> $client
      *
@@ -103,7 +109,7 @@ trait RedisClients {
     }
 
     /**
-     * Name the flags that mean something. A plain connection reports "N", which is worth no space at all.
+     * Flags worth showing, a plain connection ("N") shows nothing.
      *
      * @return array<int, string>
      */

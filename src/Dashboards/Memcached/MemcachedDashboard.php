@@ -12,13 +12,16 @@ use RobiNN\Pca\Config;
 use RobiNN\Pca\Csrf;
 use RobiNN\Pca\Dashboards\DashboardException;
 use RobiNN\Pca\Dashboards\DashboardInterface;
+use RobiNN\Pca\Dashboards\TabsTrait;
 use RobiNN\Pca\Helpers;
 use RobiNN\Pca\Http;
+use RobiNN\Pca\KeyNamespaces;
 use RobiNN\Pca\ReadonlyMode;
 use RobiNN\Pca\Template;
 
 class MemcachedDashboard implements DashboardInterface {
     use MemcachedTrait;
+    use TabsTrait;
 
     /**
      * @var array<int, array<string, int|string>>
@@ -35,7 +38,7 @@ class MemcachedDashboard implements DashboardInterface {
         $server = Http::get('server', 0);
         $this->current_server = array_key_exists($server, $this->servers) ? $server : 0;
 
-        if (ReadonlyMode::enabled() || !$this->consoleEnabled()) {
+        if (ReadonlyMode::enabled($this->servers[$this->current_server] ?? null) || !$this->consoleEnabled()) {
             unset($this->tabs['console']);
         }
     }
@@ -95,70 +98,21 @@ class MemcachedDashboard implements DashboardInterface {
         try {
             $this->memcached = $this->connect($this->servers[$this->current_server]);
 
-            if (isset($_GET['panels'])) {
-                return Helpers::getPanelsJson($this->getPanelsData(Http::get('tab') === 'commands_stats'));
-            }
-
-            if (isset($_GET['metrics'])) {
-                return (new MemcachedMetrics($this->memcached, $this->servers, $this->current_server))->collectAndRespond();
-            }
-
-            if (isset($_GET['watcher'])) {
-                return $this->watcherAjax();
-            }
-
-            if (isset($_GET['console'])) {
-                return $this->consoleAjax();
-            }
-
-            if (isset($_GET['view'], $_GET['key'])) {
-                return $this->viewKey();
-            }
-
-            if (isset($_GET['namespaces'])) {
-                if (!headers_sent()) {
-                    header('Content-Type: application/json');
-                }
-
-                return Helpers::ajaxJson($this->keysNamespaceStep((string) Http::get('namespaces', '', true)));
-            }
-
-            if (isset($_GET['deletenamespace'])) {
-                if (!Csrf::validateToken(Http::post('csrf_token', ''))) {
-                    return Helpers::alert('Invalid CSRF token.', 'error');
-                }
-
-                return Helpers::deleteNamespaceAjax(fn (string $namespace): array => $this->deleteNamespaceStep($namespace));
-            }
-
-            if (isset($_GET['deleteall'])) {
-                if (!Csrf::validateToken(Http::post('csrf_token', ''))) {
-                    return Helpers::alert('Invalid CSRF token.', 'error');
-                }
-
-                return $this->deleteAllKeys();
-            }
-
-            if (isset($_GET['delete'])) {
-                if (!Csrf::validateToken(Http::post('csrf_token', ''))) {
-                    return Helpers::alert('Invalid CSRF token.', 'error');
-                }
-
-                return Helpers::deleteKey(fn (string $key): bool => $this->memcached->delete($key));
-            }
-        } catch (DashboardException|MemcachedException $e) {
-            if (isset($_GET['panels']) || isset($_GET['metrics'])) {
-                if (!headers_sent()) {
-                    header('Content-Type: application/json');
-                }
-
-                return Helpers::ajaxJson(['error' => $e->getMessage()]);
-            }
-
-            return Helpers::alert($e->getMessage(), 'error');
+            return Helpers::route([
+                'panels'          => fn (): string => Helpers::getPanelsJson($this->getPanelsData()),
+                'metrics'         => fn (): string => (new MemcachedMetrics($this->memcached, $this->servers, $this->current_server))->collectAndRespond(),
+                'commands'        => fn (): string => $this->template->render('dashboards/memcached/commands_table', $this->commandsStatsTab()),
+                'watcher'         => $this->watcherAjax(...),
+                'console'         => $this->consoleAjax(...),
+                'view,key'        => $this->viewKey(...),
+                'namespaces'      => fn (): string => KeyNamespaces::json($this->namespaceStep((string) Http::get('namespaces', '', true), KeyNamespaces::keysLimit())),
+                'deletenamespace' => fn (): string => KeyNamespaces::delete($this->deleteNamespaceStep(...)),
+                'deleteall'       => fn (): string => Csrf::protect($this->deleteAllKeys(...)),
+                'delete'          => fn (): string => Csrf::protect(fn (): string => Helpers::deleteKey(fn (string $key): bool => $this->memcached->delete($key))),
+            ]);
+        } catch (DashboardException $e) {
+            return Helpers::ajaxError($e->getMessage());
         }
-
-        return '';
     }
 
     public function dashboard(): string {
@@ -173,17 +127,7 @@ class MemcachedDashboard implements DashboardInterface {
             $this->template->addGlobal('ajax_panels', true);
             $this->template->addGlobal('side', Helpers::panels($this->getPanelsData()));
 
-            $tabs = $this->template->render('components/tabs', ['links' => $this->tabs, 'main' => true,]);
-
-            if (isset($_GET['view'], $_GET['key'])) {
-                return $tabs.$this->viewKey();
-            }
-
-            if (isset($_GET['form'])) {
-                return $tabs.$this->form();
-            }
-
-            return $tabs.$this->mainDashboard();
+            return $this->renderTabs().$this->mainDashboard();
         } catch (DashboardException|MemcachedException $e) {
             return $this->template->render('components/alert', ['message' => htmlspecialchars($e->getMessage()), 'alert_color' => 'error', 'inline' => true]);
         }

@@ -12,14 +12,14 @@ trait AnalysisTrait {
     private int $top_items = 15;
 
     /**
-     * The lowest value still worth collecting, per column. Set once a buffer has been trimmed.
+     * The lowest value still worth collecting, per column.
      *
      * @var array<string, int>
      */
     private array $top_thresholds = [];
 
     /**
-     * Cutoffs left over from a previous run would silently drop rows from the next one, so every analysis has to start with this.
+     * Must run before every analysis, old cutoffs would drop rows.
      */
     private function resetTopThresholds(): void {
         $this->top_thresholds = [];
@@ -30,20 +30,22 @@ trait AnalysisTrait {
      *
      * @param array<int, array<string, mixed>> $buffer
      * @param array<string, mixed>             $row
-     * @param int|null                         $limit How many rows the list keeps, $top_items by default.
      */
-    private function collectTop(array &$buffer, array $row, string $column, ?int $limit = null): void {
+    private function collectTop(array &$buffer, array $row, string $column): void {
         if (isset($this->top_thresholds[$column]) && $row[$column] <= $this->top_thresholds[$column]) {
             return;
         }
 
         $buffer[] = $row;
-        $limit ??= $this->top_items;
 
-        if (count($buffer) >= $limit * 10) {
-            $buffer = $this->topRows($buffer, $column, $limit);
+        if (count($buffer) >= $this->top_items * 10) {
+            $buffer = $this->topRows($buffer, $column, $this->top_items);
             $this->top_thresholds[$column] = (int) end($buffer)[$column];
         }
+    }
+
+    private function canMakeTop(string $column, int $value): bool {
+        return !isset($this->top_thresholds[$column]) || $value > $this->top_thresholds[$column];
     }
 
     /**
@@ -54,13 +56,24 @@ trait AnalysisTrait {
             return $key;
         }
 
-        $parts = explode($separator, $key);
+        // Faster than explode() and implode() for every key.
+        $end = strpos($key, $separator);
 
-        if (count($parts) === 1) {
+        if ($end === false) {
             return '(no namespace)';
         }
 
-        return implode($separator, array_slice($parts, 0, min($depth, count($parts) - 1)));
+        for ($i = 1; $i < $depth; $i++) {
+            $next = strpos($key, $separator, $end + strlen($separator));
+
+            if ($next === false) {
+                break;
+            }
+
+            $end = $next;
+        }
+
+        return substr($key, 0, $end);
     }
 
     /**

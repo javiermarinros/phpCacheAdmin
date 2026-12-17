@@ -1,3 +1,5 @@
+/* global echarts */
+
 const ajax = (endpoint, callback, data = null, send_json = true) => {
     let url = window.location.href;
     url += url.includes('?') ? '&' : '?';
@@ -89,25 +91,60 @@ function number_format(number, decimals = 0) {
 }
 
 function format_bytes(bytes, decimals = 2) {
-    if (bytes > 1099511627776) {
+    if (bytes >= 1099511627776) {
         return number_format(bytes / 1099511627776, decimals) + 'TB';
     }
 
-    if (bytes > 1073741824) {
+    if (bytes >= 1073741824) {
         return number_format(bytes / 1073741824, decimals) + 'GB';
     }
 
-    if (bytes > 1048576) {
+    if (bytes >= 1048576) {
         return number_format(bytes / 1048576, decimals) + 'MB';
     }
 
-    if (bytes > 1024) {
+    if (bytes >= 1024) {
         return number_format(bytes / 1024, decimals) + 'KB';
     }
 
-    // A byte count has no fraction: 0B, not 0,00B.
     return number_format(bytes, 0) + 'B';
 }
+
+// The same as Format::seconds() in PHP.
+const format_duration = (seconds, units = 4) => {
+    const parts = [];
+
+    for (const [name, size] of [['day', 86400], ['hour', 3600], ['minute', 60], ['second', 1]]) {
+        const value = Math.floor(seconds / size);
+        seconds %= size;
+
+        if (value > 0) {
+            parts.push(`${value} ${name}${value === 1 ? '' : 's'}`);
+        }
+    }
+
+    return parts.slice(0, units).join(' ');
+};
+
+const ttl_countdown = () => {
+    const cells = document.querySelectorAll('[data-ttl]');
+
+    if (cells.length === 0) {
+        return;
+    }
+
+    const start = Date.now();
+
+    setInterval(() => {
+        const elapsed = Math.floor((Date.now() - start) / 1000);
+
+        cells.forEach(cell => {
+            const left = parseInt(cell.dataset.ttl, 10) - elapsed;
+            cell.textContent = left > 0 ? format_duration(left, 1) : 'Expired';
+            cell.title = left > 0 ? format_duration(left) : 'Expired';
+        });
+    }, 1000);
+};
 
 class TreeView {
     constructor(element) {
@@ -263,7 +300,11 @@ class KeyList {
             from.textContent = '0';
         }
 
-        document.getElementById('table-no-keys')?.classList.toggle('hidden', left > 0);
+        const no_keys = document.getElementById('table-no-keys');
+
+        if (no_keys !== null) {
+            no_keys.classList.toggle('hidden', left > 0);
+        }
     }
 
     #init_delete_selected() {
@@ -334,12 +375,33 @@ class KeyList {
             return;
         }
 
+        const form = document.getElementById('delete_all_form');
+        const name = document.getElementById('delete_all_name');
+        const confirm_button = document.getElementById('delete_all_confirm');
+
+        // The modal opens by itself (data-modal-target), the name has to be typed again each time.
         delete_all.addEventListener('click', () => {
-            if (!window.confirm('Are you sure you want to remove all items?')) {
+            name.value = '';
+            confirm_button.disabled = true;
+            setTimeout(() => name.focus(), 50);
+        });
+
+        name.addEventListener('input', () => {
+            confirm_button.disabled = name.value.trim() !== name.dataset.expected;
+        });
+
+        form.addEventListener('submit', (e) => {
+            e.preventDefault();
+
+            if (confirm_button.disabled) {
                 return;
             }
 
+            confirm_button.disabled = true;
+
             ajax('deleteall', (request) => {
+                form.querySelector('[data-modal-dismiss]').click();
+
                 if (ajax_ok(request)) {
                     set_alerts(request.response);
 
@@ -351,13 +413,14 @@ class KeyList {
                         });
                     }
 
+                    document.querySelector('.namespaceview')?.remove();
                     document.getElementById('table-no-keys').classList.remove('hidden');
                 }
             }, {});
         });
     }
 
-    // Check all keys in a table or a tree view group (delegated, the per-folder checkboxes are nested).
+    // Check all keys in a table or a tree view group.
     #init_check_all() {
         document.addEventListener('change', (e) => {
             if (!e.target.matches('input[type="checkbox"].check-all')) {
@@ -695,7 +758,16 @@ const auth_warning = (modal) => {
 };
 
 /**
- * Sets the first user from the notice. The server logs this session in, so the page is reloaded once it answers.
+ * The reply of the auth setup endpoint.
+ *
+ * @typedef {Object} AuthSetupResponse
+ * @property {string} [error]
+ * @property {string} [snippet] The config.php line to add by hand when the file is not writable.
+ * @property {string} [message]
+ */
+
+/**
+ * Sets the first user from the notice, then reloads the page.
  */
 const auth_setup = () => {
     const form = document.getElementById('auth_setup_form');
@@ -726,6 +798,7 @@ const auth_setup = () => {
         result.className = 'hidden';
 
         ajax('authsetup', request => {
+            /** @type {AuthSetupResponse|null} */
             const data = ajax_ok(request) ? parse_json(request) : null;
 
             if (data === null) {
@@ -830,9 +903,7 @@ class ViewKeyModal {
 }
 
 /**
- * Sub-item search (view a key array)
- *
- * Delegated so it also works when the key view is loaded into a modal.
+ * Sub-item search in a key view, delegated so it also works in the modal.
  */
 const submit_subsearch = () => {
     const form = document.getElementById('subsearch_form');
@@ -860,10 +931,7 @@ document.addEventListener('keypress', e => {
 });
 
 /**
- * Charts
- *
- * Updating:
- * https://echarts.apache.org/en/builder/echarts.html?charts=line,treemap&components=gridSimple,title,legendScroll,tooltip&svg=true&api=true
+ * Charts, custom ECharts build: https://echarts.apache.org/en/builder/echarts.html?charts=line,treemap&components=gridSimple,title,legendScroll,tooltip&svg=true&api=true
  */
 const chart_series_names = new WeakMap();
 
@@ -897,12 +965,21 @@ const metric_tile = (id, value, note = ' ') => {
     document.getElementById(`metric_${id}_note`).textContent = note;
 };
 
+/**
+ * One stored metrics sample, as the metrics endpoint returns it.
+ *
+ * @typedef {Object} MetricsSample
+ * @property {string} timestamp
+ * @property {number} unix_timestamp
+ * @property {Object<string, number>} [commands_stats] Redis only, cumulative calls per command.
+ */
 class Metrics {
     static #live_storage_key = 'metrics_live';
 
     constructor(render_charts, chart_config) {
         this.render_charts = render_charts;
         this.chart_config = chart_config;
+        /** @type {MetricsSample[]} */
         this.data = [];
         this.live_timer = null;
         this.live = localStorage.getItem(Metrics.#live_storage_key) === 'true';
@@ -930,6 +1007,8 @@ class Metrics {
 
     /**
      * The stored samples are never modified, so the same last one means the same data.
+     *
+     * @param {MetricsSample[]} data
      */
     #unchanged(data) {
         const last = (points) => points.length > 0 ? points[points.length - 1].unix_timestamp : 0;
@@ -1102,6 +1181,12 @@ class Metrics {
     }
 }
 
+/**
+ * @typedef {Object} ConsoleCommand
+ * @property {string} args
+ * @property {string} summary
+ */
+
 class Console {
     constructor(options) {
         this.output = document.getElementById('console');
@@ -1121,6 +1206,7 @@ class Console {
         this.history = [];
         this.history_index = 0; // points one past the last entry (i.e., the "new" line)
 
+        /** @type {Object<string, ConsoleCommand>} */
         this.commands = {};
         this.command_names = [];
 
@@ -1400,7 +1486,7 @@ class TabsOverflow {
 }
 
 /**
- * Settings modal: tabs, server rows and saving over ajax. Untouched passwords are sent as null, so the server keeps them.
+ * Settings modal: tabs, server rows and saving over ajax, untouched passwords are sent as null.
  */
 class SettingsForm {
     constructor(form) {
@@ -1577,91 +1663,52 @@ class SettingsForm {
     }
 }
 
-/**
- * TTL countdown: the TTL cells of the key lists count down every second from the page load.
- */
-const format_seconds = (seconds, parts = 4) => {
-    const units = [['day', 86400], ['hour', 3600], ['minute', 60], ['second', 1]];
-    const out = [];
-
-    for (const [name, size] of units) {
-        const value = Math.floor(seconds / size);
-        seconds %= size;
-
-        if (value > 0 && out.length < parts) {
-            out.push(`${value} ${name}${value === 1 ? '' : 's'}`);
-        }
-    }
-
-    return out.length ? out.join(' ') : '0 seconds';
-};
-
-const init_ttl_countdown = () => {
-    const cells = [...document.querySelectorAll('[data-ttl]')];
-
-    if (!cells.length) {
-        return;
-    }
-
-    const start = Date.now();
-
-    setInterval(() => {
-        const elapsed = Math.floor((Date.now() - start) / 1000);
-
-        cells.forEach(cell => {
-            const left = parseInt(cell.dataset.ttl, 10) - elapsed;
-            cell.textContent = left > 0 ? format_seconds(left, 1) : 'Expired';
-            cell.title = left > 0 ? format_seconds(left) : 'Expired';
-        });
-    }, 1000);
-};
+new ThemeSwitcher();
 
 /**
- * Namespace view: each level is scanned in batches (one request reads ~0.5 s of keys and returns their sums per namespace).
- * The batches are added up here, then the level is sorted by size, paged and drawn with the <template> rows of the page.
+ * Namespace view: the keys grouped by prefix, one level at a time.
  */
 class NamespaceView {
     constructor(element) {
         this.element = element;
         this.separator = element.dataset.separator;
-        this.per_page = parseInt(element.dataset.perPage, 10) || 100;
-        this.title_keys = parseInt(element.dataset.titleKeys, 10) || 0;
-        this.direct_keys = parseInt(element.dataset.directKeys, 10) || 0;
+        this.per_page = Math.max(1, parseInt(element.dataset.perPage, 10) || 50);
+        this.keys_limit = parseInt(element.dataset.keysLimit, 10) || 0;
         this.total = element.dataset.total === '' ? null : parseInt(element.dataset.total, 10);
+        this.summary = element.querySelector('.ns-summary');
+        this.expand_button = element.querySelector('.ns-expand-all');
         this.expanded = false;
         this.levels = new WeakMap();
-        // Scans run one after another, so "Expand all" does not start many scans of the database at once.
-        this.queue = Promise.resolve();
+        this.queue = Promise.resolve(); // one scan at a time
 
-        element.addEventListener('click', e => this.#handle_click(e));
-        this.#load(element.querySelector('.namespace-children-content'));
+        element.addEventListener('click', e => this.#click(e));
+        this.#load(element.querySelector('.ns-level'));
     }
 
-    #handle_click(e) {
-        const toggle = e.target.closest('.namespace-toggle');
+    #click(e) {
+        const toggle = e.target.closest('.ns-toggle');
         if (toggle) {
-            this.#toggle(toggle.closest('.namespace-item, .namespace-direct'));
+            this.#toggle(toggle.closest('.ns-item'));
             return;
         }
 
         const page = e.target.closest('.ns-page');
         if (page) {
-            const content = page.closest('.namespace-children-content');
-            const level = this.levels.get(content);
-            level.page = parseInt(page.dataset.page, 10);
-            level.keys ? this.#render_keys(content) : this.#render(content);
+            const container = page.closest('.ns-level');
+            const level = this.levels.get(container);
+            level.page += parseInt(page.dataset.step, 10);
+            this.#render(container, level);
             return;
         }
 
-        const delete_button = e.target.closest('.delete-namespace');
-        if (delete_button) {
-            this.#delete(delete_button.closest('.namespace-item'));
+        const remove = e.target.closest('.ns-delete');
+        if (remove) {
+            void this.#delete(remove.closest('.ns-item'));
             return;
         }
 
-        const expand_all = e.target.closest('.expand-all-namespaces');
-        if (expand_all) {
-            this.#toggle_all(expand_all);
+        if (e.target.closest('.ns-expand-all')) {
+            this.#toggle_all();
         }
     }
 
@@ -1669,312 +1716,433 @@ class NamespaceView {
         return document.getElementById(id).content.firstElementChild.cloneNode(true);
     }
 
-    #message(id, text) {
-        const element = this.#clone(id);
-        element.textContent = text;
-        return element;
+    #message(level, text, error = false) {
+        const message = this.#clone('ns-message');
+        message.textContent = text;
+        message.style.paddingLeft = this.#indent(level, '1.5rem');
+        message.classList.toggle('text-red-500', error);
+        return message;
+    }
+
+    #indent(level, extra = '0px') {
+        return `calc(${level.depth * 1.25}rem + ${extra})`;
+    }
+
+    #path(level, name) {
+        return level.prefix === '' ? name : level.prefix + this.separator + name;
+    }
+
+    #table_url(prefix) {
+        const url = new URL(location.href);
+        url.searchParams.set('view', 'table');
+        url.searchParams.delete('p');
+
+        if (prefix === '') {
+            url.searchParams.delete('s');
+        } else {
+            url.searchParams.set('s', prefix + this.separator);
+            url.searchParams.set('match', 'prefix');
+        }
+
+        return url.href;
     }
 
     #toggle(item, show = null) {
-        const children = item.querySelector(':scope > .namespace-children');
-        const will_show = show ?? children.classList.contains('hidden');
+        const container = item.querySelector(':scope > .ns-level');
+        const button = item.querySelector('.ns-toggle');
+        const open = show ?? container.classList.contains('hidden');
 
-        children.classList.toggle('hidden', !will_show);
-        item.querySelector(':scope > div > .namespace-toggle svg').classList.toggle('-rotate-90', !will_show);
+        container.classList.toggle('hidden', !open);
+        button.setAttribute('aria-expanded', String(open));
+        button.querySelector('svg').classList.toggle('-rotate-90', !open);
 
-        const content = children.querySelector(':scope > .namespace-children-content');
-        if (will_show && !this.levels.has(content)) {
-            this.#load(content);
+        if (open && !this.levels.has(container)) {
+            this.#load(container);
         }
     }
 
-    // Expands (or collapses) the namespaces with children that are on the page now.
-    #toggle_all(button) {
+    #toggle_all() {
+        const items = [...this.element.querySelectorAll('.ns-item')].filter(item => item.offsetParent !== null);
+
         this.expanded = !this.expanded;
-        button.textContent = this.expanded ? 'Collapse all' : 'Expand all';
-
-        this.element.querySelectorAll('.namespace-item[data-has-children="1"]').forEach(item => this.#toggle(item, this.expanded));
+        items.forEach(item => this.#toggle(item, this.expanded));
+        this.expand_button.textContent = this.expanded ? 'Collapse all' : 'Expand all';
     }
 
-    #load(content) {
-        // A direct keys list (data-direct) scans the same prefix, but keeps the [name, size] of each direct key.
-        // direct_list: the direct keys sent with the batches, kept while the level has at most 'direct_keys' of them.
-        const level = {prefix: content.dataset.namespace, keys: content.dataset.direct === '1' ? [] : null, direct_list: [], cursor: '0', scanned: 0, direct: [0, 0, []], namespaces: new Map(), list: null, page: 1};
+    #load(container) {
+        const level = {
+            prefix: container.dataset.prefix,
+            depth: parseInt(container.dataset.depth, 10),
+            cursor: '0',
+            scanned: 0,
+            namespaces: new Map(),
+            direct: {count: 0, size: 0},
+            keys: [],
+            entries: [],
+            page: 1,
+        };
 
-        this.levels.set(content, level);
-        content.replaceChildren(this.#message('ns-progress', 'Waiting...'));
-        this.queue = this.queue.then(() => this.#scan(content, level));
+        this.levels.set(container, level);
+        container.replaceChildren(this.#message(level, 'Waiting...'));
+        this.queue = this.queue.then(() => this.#read(container, level));
     }
 
-    async #scan(content, level) {
-        // The total is known only for the whole database (top level without a search).
+    async #read(container, level) {
         const total = level.prefix === '' && this.total !== null ? ` of ${number_format(this.total)}` : '';
 
         do {
-            content.replaceChildren(this.#message('ns-progress', `Scanning... ${number_format(level.scanned)}${total} keys`));
+            container.replaceChildren(this.#message(level, `Reading keys... ${number_format(level.scanned)}${total}`));
 
-            const query = `namespaces=${encodeURIComponent(level.prefix)}&nscursor=${encodeURIComponent(level.cursor)}${level.keys ? '&nsdirect=1' : ''}`;
-            const request = await new Promise(resolve => ajax(query, resolve));
+            const params = new URLSearchParams({
+                namespaces: level.prefix,
+                nscursor: level.cursor,
+                nskeys: String(this.keys_limit - level.keys.length)
+            });
+            const request = await new Promise(resolve => ajax(params.toString(), resolve));
             const data = ajax_ok(request) ? parse_json(request) : null;
 
-            if (!data) {
-                // An error comes back as an alert (HTML built by the server), or as nothing.
-                const error = this.#message('ns-error', request.response ? '' : 'Failed to load the namespaces.');
-                error.innerHTML = request.response || error.textContent;
-                content.replaceChildren(error);
-                this.levels.delete(content);
+            if (!data || data.error) {
+                container.replaceChildren(this.#message(level, data?.error ?? 'Failed to read the keys.', true));
+                this.levels.delete(container);
                 return;
             }
 
-            this.#merge(level, data);
+            this.#add_batch(level, data);
         } while (level.cursor !== '0');
 
-        level.list = level.keys ? level.keys.sort((a, b) => b[1] - a[1]) : [...level.namespaces.values()].sort((a, b) => b[2] - a[2]);
+        const by_size = (a, b) => b.size - a.size;
+        level.entries = [...[...level.namespaces.values()].sort(by_size), ...level.keys.sort(by_size)];
         level.namespaces = null;
-        level.keys ? this.#render_keys(content) : this.#render(content);
+
+        this.#render(container, level);
+
+        const first = level.prefix === '' ? container.querySelector(':scope > .ns-item') : null;
+
+        if (first) {
+            this.#toggle(first, true);
+        }
     }
 
-    // Adds one batch: direct = [count, size, names], namespace = [name, count, size, has children, direct keys, names].
-    #merge(level, data) {
-        level.cursor = data.cursor;
+    #add_batch(level, data) {
+        level.cursor = String(data.cursor);
         level.scanned += data.scanned;
+        level.direct.count += data.direct.count;
+        level.direct.size += data.direct.size;
 
-        if (level.keys) {
-            level.keys.push(...data.keys);
-            return;
+        for (const [key, size] of data.keys.slice(0, this.keys_limit - level.keys.length)) {
+            level.keys.push({key, size});
         }
 
-        const [count, size, names] = data.direct;
+        for (const namespace of data.namespaces) {
+            const known = level.namespaces.get(namespace.name);
 
-        // The server sends only the first 'direct_keys' direct keys of a batch: once some are missing, the list is incomplete.
-        if (level.direct_list && (data.keys.length < count || level.direct_list.length + count > this.direct_keys)) {
-            level.direct_list = null;
-        } else if (level.direct_list) {
-            level.direct_list.push(...data.keys);
-        }
-
-        level.direct[0] += count;
-        level.direct[1] += size;
-        level.direct[2].push(...names.slice(0, this.title_keys - level.direct[2].length));
-
-        for (const [name, ns_count, ns_size, has_children, direct_keys, ns_names] of data.namespaces) {
-            const namespace = level.namespaces.get(name) ?? [name, 0, 0, 0, 0, []];
-
-            namespace[1] += ns_count;
-            namespace[2] += ns_size;
-            namespace[3] = namespace[3] || has_children;
-            namespace[4] += direct_keys;
-            namespace[5].push(...ns_names.slice(0, this.title_keys - namespace[5].length));
-            level.namespaces.set(name, namespace);
+            if (known) {
+                known.count += namespace.count;
+                known.size += namespace.size;
+                known.nested ||= namespace.nested;
+            } else {
+                level.namespaces.set(namespace.name, {...namespace});
+            }
         }
     }
 
-    // Key names are listed on hover only when all of them fit ('nstitlekeys').
-    #names_title(element, count, names) {
-        if (count > 0 && count <= this.title_keys && names.length) {
-            element.title = names.join(', ');
-        }
-    }
-
-    #size_bar(row, size, total_size) {
-        const percentage = total_size > 0 ? size / total_size * 100 : 0;
-
-        row.querySelector('.ns-bar').style.width = `${percentage}%`;
-        row.querySelector('.ns-percent').textContent = `${number_format(percentage, 1)}%`;
-    }
-
-    #render(content) {
-        const level = this.levels.get(content);
-        const [direct_count, direct_size, direct_names] = level.direct;
-        const total_size = level.list.reduce((sum, namespace) => sum + namespace[2], direct_size);
-        const pages = Math.max(1, Math.ceil(level.list.length / this.per_page));
+    #render(container, level) {
+        const total_size = level.entries.reduce((sum, entry) => sum + (entry.key === undefined ? entry.size : 0), level.direct.size);
+        const pages = Math.max(1, Math.ceil(level.entries.length / this.per_page));
         const nodes = [];
 
         level.page = Math.min(Math.max(1, level.page), pages);
 
-        if (direct_count > 0) {
-            const row = this.#clone('ns-direct');
-            const label = row.querySelector('.ns-name');
+        for (const entry of level.entries.slice((level.page - 1) * this.per_page, level.page * this.per_page)) {
+            const row = entry.key === undefined ? this.#namespace_row(level, entry) : this.#key_row(level, entry);
+            const percent = total_size > 0 ? entry.size / total_size * 100 : 0;
 
-            label.textContent = `${number_format(direct_count)} direct key${direct_count > 1 ? 's' : ''}${level.prefix === '' ? ' (not in any namespace)' : ''}`;
-            this.#names_title(label, direct_count, direct_names);
-            row.querySelector('.ns-size').textContent = format_bytes(direct_size);
-            this.#size_bar(row, direct_size, total_size);
-            const keys_content = row.querySelector('.namespace-children-content');
-            keys_content.dataset.namespace = level.prefix;
+            row.querySelector('.ns-size').textContent = format_bytes(entry.size);
+            row.querySelector('.ns-bar').style.width = `${percent}%`;
+            row.querySelector('.ns-percent').textContent = `${number_format(percent, percent > 0 && percent < 10 ? 1 : 0)}%`;
             nodes.push(row);
-
-            // All the direct keys came with the scan: the list is ready, opening it does not scan again.
-            if (level.direct_list) {
-                this.levels.set(keys_content, {prefix: level.prefix, keys: level.direct_list, list: [...level.direct_list].sort((a, b) => b[1] - a[1]), page: 1});
-                this.#render_keys(keys_content);
-            }
         }
 
-        const pager = pages > 1 ? this.#pager(level, pages) : null;
+        if (level.direct.count > level.keys.length) {
+            const more = this.#clone('ns-more');
+            more.querySelector('.ns-text').textContent = `${number_format(level.keys.length)} of ${number_format(level.direct.count)} keys of this level are listed.`;
+            more.querySelector('.ns-filter').href = this.#table_url(level.prefix);
+            more.style.paddingLeft = this.#indent(level, '1.5rem');
+            nodes.push(more);
+        }
 
-        if (pager) {
+        if (pages > 1) {
+            const pager = this.#clone('ns-pager');
+            const first = (level.page - 1) * this.per_page + 1;
+            const last = Math.min(level.page * this.per_page, level.entries.length);
+
+            pager.querySelector('.ns-text').textContent = `${number_format(first)} - ${number_format(last)} of ${number_format(level.entries.length)}`;
+            pager.querySelector('[data-step="-1"]').disabled = level.page === 1;
+            pager.querySelector('[data-step="1"]').disabled = level.page === pages;
             nodes.push(pager);
         }
 
-        for (const namespace of level.list.slice((level.page - 1) * this.per_page, level.page * this.per_page)) {
-            nodes.push(this.#item(level, namespace, total_size));
+        if (level.prefix === '') {
+            this.#summary(level, total_size);
         }
 
-        if (pager) {
-            nodes.push(pager.cloneNode(true));
-        }
-
-        if (!level.list.length && !direct_count) {
+        if (nodes.length === 0) {
             if (level.prefix === '') {
-                document.getElementById('table-no-keys')?.classList.remove('hidden');
+                const no_keys = document.getElementById('table-no-keys');
+
+                if (no_keys !== null) {
+                    no_keys.classList.remove('hidden');
+                }
             } else {
-                nodes.push(this.#clone('ns-empty'));
+                nodes.push(this.#message(level, 'No keys.'));
             }
         }
 
-        content.replaceChildren(...nodes);
+        container.replaceChildren(...nodes);
     }
 
-    // The direct keys of a level, biggest first, each one a link to its key page.
-    #render_keys(content) {
-        const level = this.levels.get(content);
-        const total_size = level.list.reduce((sum, key) => sum + key[1], 0);
-        const pages = Math.max(1, Math.ceil(level.list.length / this.per_page));
-        const nodes = [];
+    #namespace_row(level, namespace) {
+        const item = this.#clone('ns-namespace');
+        const path = this.#path(level, namespace.name);
+        const name = item.querySelector('.ns-name');
+        const children = item.querySelector('.ns-level');
 
-        level.page = Math.min(Math.max(1, level.page), pages);
-
-        const pager = pages > 1 ? this.#pager(level, pages) : null;
-
-        for (const [name, size] of level.list.slice((level.page - 1) * this.per_page, level.page * this.per_page)) {
-            const row = this.#clone('ns-key');
-            const link = row.querySelector('.ns-key');
-            const url = new URL(this.element.dataset.filterUrl, location.href);
-            const key = level.prefix === '' ? name : `${level.prefix}${this.separator}${name}`;
-
-            url.searchParams.set('view', 'key');
-            url.searchParams.set('key', key);
-            link.href = url.href;
-            link.textContent = key;
-            link.title = key;
-            row.querySelector('.ns-size').textContent = format_bytes(size);
-            this.#size_bar(row, size, total_size);
-            nodes.push(row);
-        }
-
-        if (pager) {
-            nodes.unshift(pager);
-            nodes.push(pager.cloneNode(true));
-        }
-
-        content.replaceChildren(...(nodes.length ? nodes : [this.#clone('ns-empty')]));
-    }
-
-    #item(level, [name, count, size, has_children, direct_keys, names], total_size) {
-        const item = this.#clone('ns-item');
-        const path = level.prefix === '' ? name : `${level.prefix}${this.separator}${name}`;
-        const label = item.querySelector('.ns-name');
-        const filter = new URL(this.element.dataset.filterUrl, location.href);
-
-        item.dataset.namespace = path;
-        item.dataset.hasChildren = has_children ? '1' : '0';
-        label.textContent = `${name}${this.separator}*`;
-        this.#names_title(label, direct_keys, names);
-        item.querySelector('.ns-count').textContent = `${number_format(count)} key${count > 1 ? 's' : ''}`;
-        item.querySelector('.ns-size').textContent = format_bytes(size);
-        this.#size_bar(item, size, total_size);
-
-        filter.searchParams.set('s', `${path}${this.separator}*`);
-        item.querySelector('.ns-filter').href = filter.href;
-        item.querySelector('.namespace-children-content').dataset.namespace = path;
-
-        if (!has_children) {
-            item.querySelector('.namespace-toggle').style.visibility = 'hidden';
-        }
+        item.dataset.path = path;
+        item.querySelector('.ns-toggle').style.paddingLeft = this.#indent(level);
+        name.textContent = namespace.name + this.separator;
+        name.title = `${path}${this.separator}*`;
+        item.querySelector('.ns-count').textContent = `${number_format(namespace.count)} ${namespace.count === 1 ? 'key' : 'keys'}`;
+        item.querySelector('.ns-filter').href = this.#table_url(path);
+        children.dataset.prefix = path;
+        children.dataset.depth = String(level.depth + 1);
 
         return item;
     }
 
-    #pager(level, pages) {
-        const pager = this.#clone('ns-pager');
-        const container = pager.querySelector('.ns-pages');
-        const total = level.list.length;
-        const first = (level.page - 1) * this.per_page + 1;
-        const button = (page, text, disabled = false) => {
-            const element = this.#clone(page === level.page && text === String(page) ? 'ns-page-active' : 'ns-page');
-            element.dataset.page = String(page);
-            element.textContent = text;
-            element.disabled = disabled;
-            return element;
-        };
+    #key_row(level, entry) {
+        const row = this.#clone('ns-key');
+        const link = row.querySelector('.ns-key');
+        const url = this.element.dataset.keyUrl;
 
-        pager.querySelector('.ns-pager-text').textContent = `Showing ${number_format(first)} - ${number_format(Math.min(level.page * this.per_page, total))} of ${number_format(total)} ${level.keys ? 'keys' : 'namespaces'}`;
-        container.append(button(level.page - 1, '«', level.page <= 1));
-
-        for (let page = 1; page <= pages; page++) {
-            if (page === 1 || page === pages || Math.abs(page - level.page) <= 2) {
-                container.append(button(page, String(page)));
-            } else if (Math.abs(page - level.page) === 3) {
-                container.append(this.#clone('ns-gap'));
-            }
+        // pca-remote.php has no key view
+        if (url) {
+            link.href = url.replace('__key__', encodeURIComponent(entry.key));
+        } else {
+            link.className = 'truncate text-gray-700 dark:text-gray-300';
         }
 
-        container.append(button(level.page + 1, '»', level.page >= pages));
+        link.textContent = level.prefix === '' ? entry.key : entry.key.slice(level.prefix.length + this.separator.length);
+        link.title = entry.key;
+        link.style.paddingLeft = this.#indent(level, '18px'); // in line with the namespace names, past their arrow
 
-        return pager;
+        return row;
     }
 
-    // Deletes in batches, like the scan, and removes the namespace from its level when done.
-    async #delete(item) {
-        const namespace = item.dataset.namespace;
+    #summary(level, total_size) {
+        const namespaces = level.entries.filter(entry => entry.key === undefined);
+        const keys = namespaces.reduce((sum, namespace) => sum + namespace.count, level.direct.count);
 
-        if (!window.confirm(`Are you sure you want to remove all keys in the namespace "${namespace}"?`)) {
+        this.summary.textContent = `${number_format(keys)} ${keys === 1 ? 'key' : 'keys'}, ${format_bytes(total_size)} in ${number_format(namespaces.length)} ${namespaces.length === 1 ? 'namespace' : 'namespaces'}`
+            + (level.direct.count > 0 ? ` and ${number_format(level.direct.count)} outside of any` : '');
+    }
+
+    async #delete(item) {
+        const container = item.parentElement;
+        const level = this.levels.get(container);
+        const entry = level.entries.find(candidate => candidate.key === undefined && this.#path(level, candidate.name) === item.dataset.path);
+        const noun = entry.count === 1 ? 'key' : 'keys';
+
+        if (!window.confirm(`Delete ${number_format(entry.count)} ${noun} in "${item.dataset.path}${this.separator}"? This cannot be undone.`)) {
             return;
         }
 
-        const content = item.closest('.namespace-children-content');
         let cursor = '0';
         let deleted = 0;
+        let data = null;
 
-        item.style.opacity = '0.5';
+        item.classList.add('opacity-50', 'pointer-events-none');
 
         do {
-            const request = await new Promise(resolve => ajax('deletenamespace', resolve, {deletenamespace: namespace, cursor, deleted}, false));
-            const data = ajax_ok(request) ? parse_json(request) : null;
+            const request = await new Promise(resolve => ajax('deletenamespace', resolve, {
+                namespace: item.dataset.path,
+                cursor,
+                deleted
+            }, false));
+            data = ajax_ok(request) ? parse_json(request) : null;
 
-            if (!data) {
-                set_alerts(request.response);
-                item.style.opacity = '';
+            if (!data || data.error) {
+                set_alerts(data?.alert ?? request.response);
+                item.classList.remove('opacity-50', 'pointer-events-none');
                 return;
             }
 
             ({cursor, deleted} = data);
-
-            if (data.alert) {
-                set_alerts(data.alert);
-            }
         } while (cursor !== '0');
 
-        const level = this.levels.get(content);
-        const name = namespace.slice(level.prefix === '' ? 0 : level.prefix.length + this.separator.length);
+        set_alerts(data.alert);
+        level.entries = level.entries.filter(candidate => candidate !== entry);
+        this.#render(container, level);
+        this.#subtract(container, entry);
+    }
 
-        level.list = level.list.filter(entry => entry[0] !== name);
-        this.#render(content);
+    // Updates the parent rows in place, so they stay open.
+    #subtract(container, removed) {
+        for (let item = container.closest('.ns-item'); item; item = item.parentElement.closest('.ns-item')) {
+            const parent = item.parentElement;
+            const level = this.levels.get(parent);
+            const entry = level.entries.find(candidate => candidate.key === undefined && this.#path(level, candidate.name) === item.dataset.path);
+
+            entry.count -= removed.count;
+            entry.size -= removed.size;
+            item.querySelector('.ns-count').textContent = `${number_format(entry.count)} ${entry.count === 1 ? 'key' : 'keys'}`;
+            item.querySelector('.ns-size').textContent = format_bytes(entry.size);
+
+            if (level.prefix === '') {
+                this.#summary(level, level.entries.reduce((sum, candidate) => sum + (candidate.key === undefined ? candidate.size : 0), level.direct.size));
+            }
+        }
     }
 }
 
-/**
- * Bootstrap
- */
-new ThemeSwitcher();
+// The side panels are closed on a phone unless they were opened there before, and always open on a wider screen.
+const init_side_panels = () => {
+    const details = document.querySelector('[data-side-panels]');
+    const narrow = window.matchMedia('(max-width: 767px)');
+
+    if (!details) {
+        return;
+    }
+
+    const stored = () => {
+        try {
+            return localStorage.getItem('pca_side_panels') === 'open';
+        } catch {
+            return false;
+        }
+    };
+
+    const apply = () => {
+        details.open = !narrow.matches || stored();
+    };
+
+    details.addEventListener('toggle', () => {
+        if (narrow.matches) {
+            try {
+                localStorage.setItem('pca_side_panels', details.open ? 'open' : 'closed');
+            } catch {
+                // Private mode, it opens closed again.
+            }
+        }
+    });
+
+    narrow.addEventListener('change', apply);
+    apply();
+};
+
+// The checkbox of the hide_zero macro, the cells hide by CSS while the target has data-hide-zero.
+const init_hide_zero = () => {
+    document.querySelectorAll('[data-hide-zero-for]').forEach(checkbox => {
+        const target = document.querySelector(checkbox.dataset.hideZeroFor);
+
+        checkbox.addEventListener('change', () => target?.toggleAttribute('data-hide-zero', checkbox.checked));
+    });
+};
+
+// Client lists (Memcached Connections, Redis Clients): one tag at a time (a state or a flag) and a text filter.
+const init_table_filter = (card) => {
+    const rows = [...card.querySelectorAll('[data-filter-row]')];
+    const input = card.querySelector('[data-filter-text]');
+    const buttons = card.querySelectorAll('[data-filter-tag]');
+    const count = card.querySelector('[data-filter-count]');
+    let tag = '';
+
+    const apply = () => {
+        const text = input.value.trim().toLowerCase();
+        let shown = 0;
+
+        rows.forEach(row => {
+            const tags = row.dataset.tags ? row.dataset.tags.split('|') : [];
+            const visible = (tag === '' || tags.includes(tag)) && row.dataset.text.toLowerCase().includes(text);
+            row.classList.toggle('hidden', !visible);
+            shown += visible ? 1 : 0;
+        });
+
+        card.querySelector('[data-filter-none]')?.classList.toggle('hidden', shown > 0 || rows.length === 0);
+        count.textContent = `Showing ${number_format(shown)} of ${number_format(rows.length)}`;
+    };
+
+    buttons.forEach(button => button.addEventListener('click', () => {
+        tag = button.dataset.filterTag;
+        buttons.forEach(other => other.setAttribute('aria-pressed', String(other === button)));
+        apply();
+    }));
+
+    card.querySelectorAll('[data-filter-fill]').forEach(fill => fill.addEventListener('click', () => {
+        input.value = fill.dataset.filterFill;
+        apply();
+    }));
+
+    input.addEventListener('input', apply);
+};
+
+// Memcached Commands tab: reloads its table, the rates are counted since the previous reload.
+const init_commands_refresh = () => {
+    const container = document.getElementById('commands');
+
+    if (!container) {
+        return;
+    }
+
+    const seconds = parseInt(container.dataset.refresh, 10) || 5;
+    const pause = document.getElementById('commands_pause');
+    const state = document.getElementById('commands_state');
+    const dot = document.getElementById('commands_dot');
+    let timer = null;
+
+    const reload = () => {
+        if (document.hidden) {
+            return;
+        }
+
+        ajax('commands', request => {
+            if (ajax_ok(request)) {
+                container.innerHTML = request.response;
+            }
+        });
+    };
+
+    const run = (running) => {
+        clearInterval(timer);
+        timer = running ? setInterval(reload, seconds * 1000) : null;
+        pause.textContent = running ? 'Pause' : 'Resume';
+        pause.setAttribute('aria-pressed', String(!running));
+        state.textContent = running ? `Refreshing every ${seconds} s` : 'Paused';
+        dot.classList.toggle('animate-pulse', running);
+        dot.classList.toggle('bg-green-500', running);
+        dot.classList.toggle('bg-gray-400', !running);
+    };
+
+    pause.addEventListener('click', () => {
+        if (timer === null) {
+            reload();
+        }
+
+        run(timer === null);
+    });
+
+    run(true);
+};
 
 document.addEventListener('DOMContentLoaded', () => {
     const treeview_element = document.querySelector('.treeview');
     const tree_view = treeview_element ? new TreeView(treeview_element) : null;
 
     new KeyList(tree_view);
-    init_ttl_countdown();
+    ttl_countdown();
+    init_hide_zero();
+    init_side_panels();
+    init_commands_refresh();
+    document.querySelectorAll('[data-table-filter]').forEach(init_table_filter);
     document.querySelectorAll('.namespaceview').forEach(element => new NamespaceView(element));
 
     document.querySelectorAll('[data-tabs-overflow]').forEach(nav => new TabsOverflow(nav));
@@ -2007,3 +2175,98 @@ document.addEventListener('DOMContentLoaded', () => {
         auth_setup();
     }
 });
+
+/**
+ * A live capture log (Profiler, Pub/Sub monitor). It keeps the last max_lines, follows new lines unless scrolled up,
+ * and wires the {prefix}_freeze, {prefix}_copy and {prefix}_download buttons. A frozen log holds new lines back
+ * while the capture goes on, so it can be read. prepare(line) runs on a line right before it is shown.
+ */
+const live_log = (box, prefix, max_lines, prepare = null) => {
+    const freeze_btn = document.getElementById(`${prefix}_freeze`);
+    const copy_btn = document.getElementById(`${prefix}_copy`);
+    let held = null;
+
+    const show = (lines) => {
+        const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 20;
+
+        box.querySelector('[data-empty]')?.remove();
+        lines.forEach(line => {
+            prepare?.(line);
+            box.appendChild(line);
+        });
+
+        while (box.children.length > max_lines) {
+            box.firstElementChild.remove();
+        }
+
+        if (follow) {
+            box.scrollTop = box.scrollHeight;
+        }
+    };
+
+    const freeze_label = () => {
+        if (held === null) {
+            freeze_btn.textContent = 'Freeze';
+        } else {
+            freeze_btn.textContent = held.length > 0 ? `Resume (${held.length.toLocaleString()} new)` : 'Resume';
+        }
+    };
+
+    // What is on screen, the lines a filter hides are left out.
+    const text = () => [...box.children]
+        .filter(line => !line.hidden && !line.hasAttribute('data-empty'))
+        .map(line => [...line.children].map(part => part.textContent).filter(part => part !== '').join(' '))
+        .join('\n');
+
+    freeze_btn.addEventListener('click', () => {
+        if (held === null) {
+            held = [];
+        } else {
+            const lines = held;
+            held = null;
+            show(lines);
+            box.scrollTop = box.scrollHeight;
+        }
+
+        freeze_label();
+    });
+
+    // The Clipboard API needs HTTPS or localhost, without it Download is left.
+    copy_btn.hidden = navigator.clipboard === undefined;
+
+    copy_btn.addEventListener('click', () => {
+        navigator.clipboard.writeText(text())
+            .then(() => copy_btn.textContent = 'Copied')
+            .catch(() => copy_btn.textContent = 'Copy failed')
+            .finally(() => setTimeout(() => copy_btn.textContent = 'Copy', 1500));
+    });
+
+    document.getElementById(`${prefix}_download`).addEventListener('click', () => {
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(new Blob([text() + '\n'], {type: 'text/plain'}));
+        // In local time, like the lines.
+        const now = new Date(Date.now() - new Date().getTimezoneOffset() * 60000);
+        link.download = `${prefix}-${now.toISOString().slice(0, 19).replace(/[:T]/g, '-')}.txt`;
+        link.click();
+        URL.revokeObjectURL(link.href);
+    });
+
+    return {
+        add: (line) => {
+            if (held === null) {
+                show([line]);
+                return;
+            }
+
+            held.push(line);
+            held.splice(0, held.length - max_lines);
+            freeze_label();
+        },
+        clear: () => {
+            box.innerHTML = '';
+            held = held === null ? null : [];
+
+            freeze_label();
+        },
+    };
+};

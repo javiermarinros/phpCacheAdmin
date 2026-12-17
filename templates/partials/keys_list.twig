@@ -1,6 +1,5 @@
-{# The namespace view only exists in the dashboards that set namespaceview, the others show the table instead. #}
 {% set list_view = get('view', config('listview', 'table')) %}
-{% set list_view = list_view == 'namespaces' and not namespaceview|default(false) ? 'table' : list_view %}
+{% set list_view = list_view == 'tree' and treeview|default(false) or list_view == 'namespaces' and namespaceview|default(false) ? list_view : 'table' %}
 <div class="mb-4 card">
     <div class="flex flex-col gap-3 py-4 px-6 md:flex-row md:flex-wrap md:justify-between">
         <div class="flex flex-wrap gap-3">
@@ -74,7 +73,35 @@
                     icon: 'trash',
                     id: 'delete_all',
                     color: 'red',
+                    attributes: {'data-modal-target': '#delete-all-modal'},
                 }) }}
+
+                {% set noun = noun|default('keys') %}
+                {% set delete_all_form %}
+                    <form id="delete_all_form" class="flex flex-col gap-3 text-sm text-gray-700 dark:text-gray-200">
+                        <p>
+                            All {{ all_keys|number }} {{ noun }} on
+                            <strong>{{ server_name }}</strong>{{ delete_scope is defined ? ', ' ~ delete_scope }}
+                            will be deleted. This cannot be undone.
+                        </p>
+                        <label for="delete_all_name">Type <strong>{{ server_name }}</strong> to confirm.</label>
+                        <input id="delete_all_name" type="text" autocomplete="off" spellcheck="false" data-expected="{{ server_name }}"
+                               class="py-1.5 px-3 w-full text-sm bg-white rounded-sm border border-gray-300 focus:outline-hidden focus:ring-3 focus:ring-red-200 focus:border-red-300
+                               dark:text-white dark:bg-gray-800 dark:border-gray-600 dark:focus:ring-red-500 dark:focus:border-red-400">
+                        <div class="flex gap-2 justify-end">
+                            <button type="button" data-modal-dismiss class="py-1.5 px-3 text-sm font-semibold text-gray-600 rounded-sm dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-600">Cancel</button>
+                            {{ include('components/button.twig', {
+                                text: 'Delete all',
+                                icon: 'trash',
+                                id: 'delete_all_confirm',
+                                color: 'red',
+                                submit: true,
+                                attributes: {disabled: ''},
+                            }) }}
+                        </div>
+                    </form>
+                {% endset %}
+                {{ include('components/modal.twig', {modal_id: 'delete-all-modal', title: 'Delete all ' ~ noun, content: delete_all_form, small: true}) }}
 
                 {% if (buttons.delete_selected_btn is not defined or buttons.delete_selected_btn == true) and list_view != 'namespaces' %}
                     {{ include('components/button.twig', {
@@ -88,10 +115,14 @@
         </div>
     </div>
 
-    {% if treeview and list_view == 'tree' %}
-        {{ include('partials/tree_view.twig') }}
-    {% elseif list_view == 'namespaces' %}
+    {% if key_filters is defined and key_filters %}
+        {{ include('partials/key_filters.twig') }}
+    {% endif %}
+
+    {% if list_view == 'namespaces' %}
         {{ include('partials/namespace_view.twig') }}
+    {% elseif list_view == 'tree' %}
+        {{ include('partials/tree_view.twig') }}
     {% else %}
         {{ include('partials/table_view.twig') }}
     {% endif %}
@@ -99,7 +130,9 @@
     <div id="table-no-keys" class="{{ keys|length > 0 or list_view == 'namespaces' ? 'hidden ' : '' }}p-4 border-b border-gray-200 dark:border-gray-700 text-center dark:text-gray-400">
         No keys.
     </div>
-    <div class="py-4 px-6">{{ paginator|raw }}</div>
+    {% if paginator %}
+        <div class="py-4 px-6">{{ paginator|raw }}</div>
+    {% endif %}
 </div>
 
 {% if config('keymodal', false) %}

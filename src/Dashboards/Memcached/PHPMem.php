@@ -31,6 +31,11 @@ class PHPMem {
     private ?string $server_version = null;
 
     /**
+     * Seconds getKeys() waits for a metadump of another request to end.
+     */
+    public int $metadump_wait = 5;
+
+    /**
      * @var array<string, mixed>|null
      */
     private ?array $default_stats = null;
@@ -55,16 +60,21 @@ class PHPMem {
     /**
      * Store an item.
      *
+     * @param int $expiration In seconds, 0 never expires.
+     * @param int $flags      Client flags, ignored with the extension (it sets its own).
+     *
      * @throws MemcachedException
      */
-    public function set(string $key, mixed $value, int $expiration = 0): bool {
+    public function set(string $key, mixed $value, int $expiration = 0, int $flags = 0): bool {
+        $expiration = $this->expiration($expiration);
+
         if ($this->memcached instanceof Memcached) {
             return $this->memcached->set($key, $value, $expiration);
         }
 
-        $key = preg_replace('/[\s\x00-\x1f]+/', '', $key);
+        $key = $this->cleanKey($key);
         $value = is_scalar($value) ? (string) $value : serialize($value);
-        $raw = $this->runCommand('set '.$key.' 0 '.$expiration.' '.strlen($value)."\r\n".$value);
+        $raw = $this->runCommand('set '.$key.' '.max(0, $flags).' '.$expiration.' '.strlen($value)."\r\n".$value);
 
         return str_starts_with($raw, 'STORED');
     }
@@ -85,7 +95,11 @@ class PHPMem {
             return is_scalar($value) ? (string) $value : serialize($value);
         }
 
-        $key = preg_replace('/[\s\x00-\x1f]+/', '', $key);
+        if ($this->hasMetaCommands()) {
+            return $this->getItem($key)['value'] ?? false;
+        }
+
+        $key = $this->cleanKey($key);
         $this->sendCommand('get '.$key."\r\n");
         $header = $this->readLine();
 
@@ -101,6 +115,77 @@ class PHPMem {
         return $value;
     }
 
+    /**
+     * Read an item with its metadata.
+     *
+     * Since 1.6 this is a single "mg" with the "u" flag, so the item is not bumped in the LRU,
+     * and viewing it does not change its last access time or mark it as fetched.
+     *
+     * @return array{value: string, flags: int, size: int, exp: int, la: ?int, fetch: ?bool, cas: ?int}|null
+     *
+     * @throws MemcachedException
+     */
+    public function getItem(string $key): ?array {
+        $key = $this->cleanKey($key);
+
+        if (!$this->hasMetaCommands()) {
+            $raw = $this->runCommand('gets '.$key);
+            $newline = strpos($raw, "\r\n");
+
+            if ($newline === false || !str_starts_with($raw, 'VALUE ')) {
+                return null;
+            }
+
+            // "VALUE <key> <flags> <bytes> <cas>"
+            $header = explode(' ', substr($raw, 0, $newline));
+            $value = substr($raw, $newline + 2, (int) ($header[3] ?? 0));
+            $meta = $this->getKeyMeta($key);
+
+            return [
+                'value' => $value,
+                'flags' => (int) ($header[2] ?? 0),
+                'size'  => strlen($value),
+                'exp'   => (int) ($meta['exp'] ?? -1),
+                'la'    => isset($meta['la']) ? (int) $meta['la'] : null,
+                'fetch' => $meta['fetch'] ?? null,
+                'cas'   => isset($header[4]) ? (int) $header[4] : null,
+            ];
+        }
+
+        $raw = $this->runCommand('mg '.$key.' s t l h f c v u');
+
+        if (!str_starts_with($raw, 'VA ')) {
+            return null;
+        }
+
+        [$header, $value] = explode("\r\n", $raw, 2) + [1 => ''];
+        $meta = $this->parseMetaFlags(array_slice(explode(' ', $header), 2));
+
+        if ($this->memcached instanceof Memcached) {
+            $value = (string) $this->get($key); // the extension decodes the value
+        }
+
+        return ['value' => $value] + $meta;
+    }
+
+    /**
+     * Change the expiration without rewriting the value.
+     *
+     * @param int $expiration In seconds, 0 never expires.
+     *
+     * @throws MemcachedException
+     */
+    public function touch(string $key, int $expiration): bool {
+        $key = $this->cleanKey($key);
+        $expiration = $this->expiration($expiration);
+
+        // "touch" counts as a fetch, "mg" with "u" changes only the TTL.
+        if ($this->hasMetaCommands()) {
+            return $this->runCommand('mg '.$key.' T'.$expiration.' u') === 'HD';
+        }
+
+        return $this->runCommand('touch '.$key.' '.$expiration) === 'TOUCHED';
+    }
 
     /**
      * Delete item from the server.
@@ -108,9 +193,59 @@ class PHPMem {
      * @throws MemcachedException
      */
     public function delete(string $key): bool {
-        $key = preg_replace('/[\s\x00-\x1f]+/', '', $key);
+        return $this->runCommand('delete '.$this->cleanKey($key)) === 'DELETED';
+    }
 
-        return $this->runCommand('delete '.$key) === 'DELETED';
+    /**
+     * Delete many keys, pipelined with "noreply" so that each key does not wait for a round trip.
+     *
+     * @param iterable<string> $keys
+     *
+     * @return int Number of keys sent, a key that was already gone is counted too.
+     *
+     * @throws MemcachedException
+     */
+    public function deleteMany(iterable $keys, int $batch = 500): int {
+        $sent = 0;
+        $buffer = '';
+        $buffered = 0;
+
+        foreach ($keys as $key) {
+            $key = $this->cleanKey($key);
+
+            if ($key === '') {
+                continue;
+            }
+
+            $buffer .= 'delete '.$key." noreply\r\n";
+            $sent++;
+
+            if (++$buffered >= $batch) {
+                $this->syncNoreply($buffer);
+                $buffer = '';
+                $buffered = 0;
+            }
+        }
+
+        if ($buffer !== '') {
+            $this->syncNoreply($buffer);
+        }
+
+        return $sent;
+    }
+
+    /**
+     * Send noreply commands followed by "version", the reply to it means all of them were processed.
+     *
+     * @throws MemcachedException
+     */
+    private function syncNoreply(string $commands): void {
+        $this->sendCommand($commands."version\r\n");
+
+        // A malformed command is answered with an error even with noreply, skip those lines.
+        do {
+            $line = $this->readLine();
+        } while (!str_starts_with($line, 'VERSION') && $line !== '');
     }
 
     /**
@@ -206,14 +341,7 @@ class PHPMem {
     }
 
     /**
-     * Get all the keys.
-     *
-     * Note: `getAllKeys()` or `stats cachedump` based functions do not work
-     * properly, and this is currently the best way to retrieve all keys.
-     *
-     * This command requires Memcached server >= 1.4.31
-     *
-     * @link https://github.com/memcached/memcached/wiki/ReleaseNotes1431
+     * Get all keys.
      *
      * @return array<int, mixed>
      *
@@ -221,9 +349,24 @@ class PHPMem {
      */
     public function getKeys(): array {
         if (version_compare($this->version(), '1.5.19', '>=')) {
-            $this->sendCommand("lru_crawler metadump all\r\n");
-            $lines = $this->readLines();
-            $last = rtrim((string) array_pop($lines), "\r"); // END/EN terminator
+            $deadline = hrtime(true) + $this->metadump_wait * 1_000_000_000;
+
+            while (true) {
+                $this->sendCommand("lru_crawler metadump all\r\n");
+                $lines = $this->readLines();
+                $last = rtrim((string) array_pop($lines), "\r"); // END/EN terminator
+
+                // Only one metadump can run at a time, others get BUSY.
+                if (!str_starts_with($last, 'BUSY') || hrtime(true) >= $deadline) {
+                    break;
+                }
+
+                usleep(100_000);
+            }
+
+            if (str_starts_with($last, 'BUSY')) {
+                throw new MemcachedException('The keys cannot be listed now, another metadump is still running ('.$last.'). Try again in a moment.');
+            }
 
             if ($last !== 'END' && $last !== 'EN') {
                 throw new MemcachedException('metadump failed: '.$last);
@@ -277,12 +420,12 @@ class PHPMem {
     /**
      * Convert a raw key line to an array.
      *
-     * @return array<string, string|int>
+     * @return array<string, string|int|bool>
      */
     public function parseLine(string $line): array {
         $data = [];
 
-        if (preg_match_all('/(key|exp|la|size)=(\S+)/', $line, $matches, PREG_SET_ORDER)) {
+        if (preg_match_all('/(?:^| )(key|exp|la|size|fetch|cls|flags)=(\S+)/', $line, $matches, PREG_SET_ORDER)) {
             foreach ($matches as [, $key, $val]) {
                 switch ($key) {
                     case 'key':
@@ -293,7 +436,12 @@ class PHPMem {
                         break;
                     case 'la':
                     case 'size':
+                    case 'cls':
+                    case 'flags':
                         $data[$key] = (int) $val;
+                        break;
+                    case 'fetch':
+                        $data['fetch'] = $val === 'yes';
                         break;
                 }
             }
@@ -303,23 +451,33 @@ class PHPMem {
     }
 
     /**
-     * Get key metadata.
+     * Get key metadata, requires Memcached >= 1.5.19.
      *
-     * This command requires Memcached server >= 1.5.19
+     * "exp" is the remaining TTL in seconds (-1 never expires), "la" the seconds since the last access.
      *
      * @link https://github.com/memcached/memcached/wiki/ReleaseNotes1519
      *
-     * @return array<string, string|int>
+     * @return array<string, string|int|bool|null>
      *
      * @throws MemcachedException
      */
     public function getKeyMeta(string $key): array {
-        $key = preg_replace('/[\s\x00-\x1f]+/', '', $key);
+        $key = $this->cleanKey($key);
+
+        if ($this->hasMetaCommands()) {
+            $raw = $this->runCommand('mg '.$key.' s t l h f c u');
+
+            if (!str_starts_with($raw, 'HD')) {
+                return [];
+            }
+
+            return $this->parseMetaFlags(array_slice(explode(' ', $raw), 1));
+        }
 
         if (version_compare($this->version(), '1.5.19', '>=')) {
             $raw = $this->runCommand('me '.$key);
 
-            if ($raw === 'ERROR') {
+            if (!str_starts_with($raw, 'ME ')) {
                 return [];
             }
 
@@ -342,7 +500,7 @@ class PHPMem {
             }
 
             if (isset($data['exp']) && $data['exp'] !== -1) {
-                $data['exp'] = max(0, (int) $data['exp'] - time());
+                $data['exp'] = max(0, (int) $data['exp'] - $this->serverTime());
             }
 
             return $data;
@@ -352,18 +510,85 @@ class PHPMem {
     }
 
     /**
-     * Check if the key exists.
+     * The flags of a "mg" reply, e.g. ["s5", "t-1", "l12", "h0", "f0", "c3"].
+     *
+     * @param array<int, string> $tokens
+     *
+     * @return array{flags: int, size: int, exp: int, la: ?int, fetch: ?bool, cas: ?int}
+     */
+    private function parseMetaFlags(array $tokens): array {
+        $meta = ['flags' => 0, 'size' => 0, 'exp' => -1, 'la' => null, 'fetch' => null, 'cas' => null];
+
+        foreach ($tokens as $token) {
+            $value = substr($token, 1);
+
+            match ($token[0] ?? '') {
+                's' => $meta['size'] = (int) $value,
+                't' => $meta['exp'] = (int) $value,
+                'l' => $meta['la'] = (int) $value,
+                'h' => $meta['fetch'] = $value === '1',
+                'f' => $meta['flags'] = (int) $value,
+                'c' => $meta['cas'] = (int) $value,
+                default => null,
+            };
+        }
+
+        return $meta;
+    }
+
+    /**
+     * Check if the key exists, it does not count as access.
      *
      * @throws MemcachedException
      */
     public function exists(string $key): bool {
-        if (version_compare($this->version(), '1.5.19', '>=')) {
-            $key = preg_replace('/[\s\x00-\x1f]+/', '', $key);
+        if ($this->hasMetaCommands()) {
+            return str_starts_with($this->runCommand('mg '.$this->cleanKey($key).' u'), 'HD');
+        }
 
-            return str_starts_with($this->runCommand('me '.$key), 'ME ');
+        if (version_compare($this->version(), '1.5.19', '>=')) {
+            return str_starts_with($this->runCommand('me '.$this->cleanKey($key)), 'ME ');
         }
 
         return $this->get($key) !== false;
+    }
+
+    /**
+     * Meta commands (mg, ms, ...) are stable since 1.6.0.
+     *
+     * @throws MemcachedException
+     */
+    public function hasMetaCommands(): bool {
+        return version_compare($this->version(), '1.6.0', '>=');
+    }
+
+    /**
+     * The server's clock, metadump times (exp, la) are absolute timestamps of this clock.
+     *
+     * @throws MemcachedException
+     */
+    public function serverTime(): int {
+        return (int) ($this->getServerStats()['time'] ?? time());
+    }
+
+    /**
+     * Whitespace and control characters are not allowed in keys of the text protocol.
+     */
+    private function cleanKey(string $key): string {
+        return preg_replace('/[\s\x00-\x1f]+/', '', $key);
+    }
+
+    /**
+     * Memcached reads an expiration over 30 days as a unix timestamp, so longer TTLs are converted to one.
+     *
+     * @throws MemcachedException
+     */
+    private function expiration(int $seconds): int {
+        if ($seconds <= 0) {
+            return 0;
+        }
+
+        return $seconds > 2_592_000 ? $this->serverTime() + $seconds : $seconds;
     }
 
     /**
@@ -411,7 +636,7 @@ class PHPMem {
     }
 
     /**
-     * Run command.
+     * Run a raw command, \r\n is appended automatically.
      *
      * These commands should work but are not guaranteed to work on any server:
      *
@@ -446,8 +671,6 @@ class PHPMem {
      * version\r\n
      * verbosity <level>\r\n
      * quit\r\n
-     *
-     * Note: \r\n is added automatically to the end.
      *
      * @link https://github.com/memcached/memcached/blob/master/doc/protocol.txt
      *
@@ -565,8 +788,7 @@ class PHPMem {
     }
 
     /**
-     * Read a data block of an exact byte length.
-     * Data can contain anything (\r\n, "END", ...), so it cannot be read line by line.
+     * Read a data block of an exact byte length, it can contain \r\n or END.
      *
      * @throws MemcachedException
      */
@@ -581,10 +803,7 @@ class PHPMem {
     }
 
     /**
-     * Read a multi-line response (stats, metadump) until its terminating status line (END, EN, or an error reply such as BUSY).
-     *
-     * Reads in bulk and only examines the last complete line, checking line by
-     * line would be noticeably slower for large responses such as 'lru_crawler metadump all'.
+     * Read a multi-line response until its terminating status line (END, EN or an error such as BUSY).
      *
      * @throws MemcachedException
      */
@@ -599,11 +818,7 @@ class PHPMem {
     }
 
     /**
-     * Read a multi-line response as individual lines.
-     * The terminating status line (END, EN, or an error reply such as BUSY) is the last element.
-     *
-     * Unlike readUntilEndLine(), the whole response is never held in memory as one string,
-     * which matters for large outputs such as 'lru_crawler metadump all'.
+     * Read a multi-line response as lines, the terminating status line is the last element.
      *
      * @return list<string>
      *
@@ -632,7 +847,6 @@ class PHPMem {
 
     /**
      * Check whether the last complete line is a terminating status line.
-     * List responses contain no data blocks, so the terminator can only ever be the last line.
      */
     private function endsWithStatusLine(string $buffer, bool $ok_terminates = true): bool {
         if (!str_ends_with($buffer, "\n")) {

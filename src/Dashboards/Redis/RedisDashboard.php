@@ -14,13 +14,16 @@ use RobiNN\Pca\Config;
 use RobiNN\Pca\Csrf;
 use RobiNN\Pca\Dashboards\DashboardException;
 use RobiNN\Pca\Dashboards\DashboardInterface;
+use RobiNN\Pca\Dashboards\TabsTrait;
 use RobiNN\Pca\Helpers;
 use RobiNN\Pca\Http;
+use RobiNN\Pca\KeyNamespaces;
 use RobiNN\Pca\ReadonlyMode;
 use RobiNN\Pca\Template;
 
 class RedisDashboard implements DashboardInterface {
     use RedisTrait;
+    use TabsTrait;
 
     /**
      * @var array<int, array<string, int|string>>
@@ -48,13 +51,13 @@ class RedisDashboard implements DashboardInterface {
 
         $this->servers = Config::get('redis', []);
 
-        if (ReadonlyMode::enabled() || !$this->consoleEnabled()) {
-            unset($this->tabs['console']);
-        }
-
         $server = Http::get('server', 0);
 
         $this->current_server = array_key_exists($server, $this->servers) ? $server : 0;
+
+        if (ReadonlyMode::enabled($this->servers[$this->current_server] ?? null) || !$this->consoleEnabled()) {
+            unset($this->tabs['console']);
+        }
     }
 
     public static function check(): bool {
@@ -113,6 +116,8 @@ class RedisDashboard implements DashboardInterface {
             throw new DashboardException('Redis extension or Predis is not installed.');
         }
 
+        $redis->noTouch();
+
         return $redis;
     }
 
@@ -143,78 +148,26 @@ class RedisDashboard implements DashboardInterface {
         try {
             $this->redis = $this->connect($this->servers[$this->current_server]);
 
-            if (isset($_GET['panels'])) {
-                return Helpers::getPanelsJson($this->getPanelsData());
-            }
-
-            if (isset($_GET['metrics'])) {
-                return (new RedisMetrics($this->redis, $this->servers, $this->current_server))->collectAndRespond();
-            }
-
-            if (isset($_GET['pubsub'])) {
-                return $this->pubSubAjax();
-            }
-
-            if (isset($_GET['profiler'])) {
-                return $this->profilerAjax();
-            }
-
-            if (isset($_GET['console'])) {
-                return $this->consoleAjax();
-            }
-
-            if (isset($_GET['view'], $_GET['key'])) {
-                return $this->viewKey();
-            }
-
-            if (isset($_GET['namespaces'])) {
-                if (!headers_sent()) {
-                    header('Content-Type: application/json');
-                }
-
-                return Helpers::ajaxJson($this->keysNamespaceStep((string) Http::get('namespaces', '', true), (string) Http::get('nscursor', '0', true)));
-            }
-
-            if (isset($_GET['deletenamespace'])) {
-                if (!Csrf::validateToken(Http::post('csrf_token', ''))) {
-                    return Helpers::alert('Invalid CSRF token.', 'error');
-                }
-
-                return Helpers::deleteNamespaceAjax(fn (string $namespace, string $cursor): array => $this->deleteNamespaceStep($namespace, $cursor));
-            }
-
-            if (isset($_GET['deleteall'])) {
-                if (!Csrf::validateToken(Http::post('csrf_token', ''))) {
-                    return Helpers::alert('Invalid CSRF token.', 'error');
-                }
-
-                return $this->deleteAllKeys();
-            }
-
-            if (isset($_GET['delete'])) {
-                if (!Csrf::validateToken(Http::post('csrf_token', ''))) {
-                    return Helpers::alert('Invalid CSRF token.', 'error');
-                }
-
-                return Helpers::deleteKey(function (string $key): bool {
+            return Helpers::route([
+                'panels'          => fn (): string => Helpers::getPanelsJson($this->getPanelsData()),
+                'metrics'         => fn (): string => (new RedisMetrics($this->redis, $this->servers, $this->current_server))->collectAndRespond(),
+                'pubsub'          => $this->pubSubAjax(...),
+                'profiler'        => $this->profilerAjax(...),
+                'console'         => $this->consoleAjax(...),
+                'commands'        => fn (): string => $this->template->render('dashboards/redis/commands_table', $this->commandsTab()),
+                'view,key'        => $this->viewKey(...),
+                'namespaces'      => fn (): string => KeyNamespaces::json($this->namespaceStep((string) Http::get('namespaces', '', true), (string) Http::get('nscursor', '0', true), KeyNamespaces::keysLimit())),
+                'deletenamespace' => fn (): string => KeyNamespaces::delete($this->deleteNamespaceStep(...)),
+                'deleteall'       => fn (): string => Csrf::protect($this->deleteAllKeys(...)),
+                'delete'          => fn (): string => Csrf::protect(fn (): string => Helpers::deleteKey(function (string $key): bool {
                     $delete_key = $this->redis->del($key);
 
                     return is_int($delete_key) && $delete_key > 0;
-                });
-            }
+                })),
+            ]);
         } catch (DashboardException|Exception $e) {
-            if (isset($_GET['panels']) || isset($_GET['metrics'])) {
-                if (!headers_sent()) {
-                    header('Content-Type: application/json');
-                }
-
-                return Helpers::ajaxJson(['error' => $e->getMessage()]);
-            }
-
-            return Helpers::alert($e->getMessage(), 'error');
+            return Helpers::ajaxError($e->getMessage());
         }
-
-        return '';
     }
 
     public function dashboard(): string {
@@ -230,17 +183,7 @@ class RedisDashboard implements DashboardInterface {
             $panels = Helpers::panels($this->getPanelsData());
             $this->template->addGlobal('side', $this->dbSelect().$panels);
 
-            $tabs = $this->template->render('components/tabs', ['links' => $this->tabs, 'main' => true,]);
-
-            if (isset($_GET['view'], $_GET['key'])) {
-                return $tabs.$this->viewKey();
-            }
-
-            if (isset($_GET['form'])) {
-                return $tabs.$this->form();
-            }
-
-            return $tabs.$this->mainDashboard();
+            return $this->renderTabs().$this->mainDashboard();
         } catch (DashboardException|Exception $e) {
             return $this->template->render('components/alert', ['message' => htmlspecialchars($e->getMessage()), 'alert_color' => 'error', 'inline' => true]);
         }

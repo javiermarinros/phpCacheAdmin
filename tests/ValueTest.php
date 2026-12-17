@@ -9,6 +9,7 @@ declare(strict_types=1);
 namespace Tests;
 
 use Iterator;
+use JsonException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RobiNN\Pca\Value;
@@ -25,13 +26,14 @@ final class ValueTest extends TestCase {
     public static function formatProvider(): Iterator {
         $json = '{"0":"test","test":"data"}';
         $array = ['test', 'test' => 'data'];
+        $tree = (string) Value::jsonTree($json);
 
         yield 'plain string' => ['test', null, false, 'test'];
-        yield 'json' => [self::PRETTY_JSON, null, false, $json];
-        yield 'gzcompressed json' => [self::PRETTY_JSON, 'gzcompress', false, gzcompress($json)];
+        yield 'json' => [$tree, null, false, $json];
+        yield 'gzcompressed json' => [$tree, 'gzcompress', false, gzcompress($json)];
         yield 'gzencoded string' => ['test', 'gzencode', false, gzencode('test')];
-        yield 'gzdeflated serialized array' => [self::PRETTY_JSON, 'gzdeflate', true, gzdeflate(serialize($array))];
-        yield 'serialized array' => [self::PRETTY_JSON, null, true, serialize($array)];
+        yield 'gzdeflated serialized array' => [$tree, 'gzdeflate', true, gzdeflate(serialize($array))];
+        yield 'serialized array' => [$tree, null, true, serialize($array)];
     }
 
     #[DataProvider('formatProvider')]
@@ -58,9 +60,80 @@ final class ValueTest extends TestCase {
     }
 
     public function testUnknownModeFallsBackToFormatted(): void {
-        $this->assertSame(Value::format('test'), Value::format('test'));
-        $this->assertTrue(Value::isMode('hex'));
-        $this->assertFalse(Value::isMode('nonsense'));
+        $_GET['value_mode'] = 'nonsense';
+
+        $this->assertSame(Value::MODE_FORMATTED, Value::mode());
+
+        $_GET['value_mode'] = 'base64';
+
+        $this->assertSame(Value::MODE_BASE64, Value::mode());
+
+        unset($_GET['value_mode']);
+    }
+
+    public function testBase64ModeShowsTheStoredBytes(): void {
+        $compressed = gzcompress('test');
+
+        [$value, $encoder] = Value::format($compressed, Value::MODE_BASE64);
+
+        $this->assertStringContainsString(base64_encode($compressed), (string) $value);
+        $this->assertNull($encoder);
+    }
+
+    public function testJsonIsATree(): void {
+        [$value, $encoder] = Value::format(gzcompress('{"name":"a <b>","tags":[1,true,null],"empty":{}}'));
+
+        $this->assertSame('gzcompress', $encoder);
+        $this->assertStringContainsString('<div class="json-tree">', (string) $value);
+        $this->assertStringContainsString('<span class="json-tree-string">&quot;a &lt;b&gt;&quot;</span>', (string) $value);
+        $this->assertStringContainsString('<span class="json-tree-count">3 items</span>', (string) $value);
+        $this->assertStringContainsString('<span class="json-tree-literal">null</span>', (string) $value);
+        $this->assertStringContainsString('<span class="json-tree-key">&quot;empty&quot;</span>: {}', (string) $value);
+    }
+
+    /**
+     * Issue #55, escaped HTML in a string broke the old JS highlighter.
+     */
+    public function testJsonTreeOfEscapedHtml(): void {
+        $json = '{"html":"<li><a href=\"\/ship\" class=\"x\">Ship<\/a><br \/><span>it\'s<\/span><\/li>","say \"hi\"":"<script>alert(1)<\/script>","total_count":1}';
+
+        $tree = (string) Value::format($json)[0];
+
+        $this->assertStringContainsString(
+            '<span class="json-tree-string">&quot;&lt;li&gt;&lt;a href=\&quot;/ship\&quot; class=\&quot;x\&quot;&gt;Ship&lt;/a&gt;&lt;br /&gt;&lt;span&gt;it&#039;s&lt;/span&gt;&lt;/li&gt;&quot;</span>',
+            $tree
+        );
+        $this->assertStringContainsString('<span class="json-tree-key">&quot;say \&quot;hi\&quot;&quot;</span>', $tree);
+        $this->assertStringNotContainsString('<script>', $tree);
+        $this->assertStringNotContainsString('<\/', $tree);
+        // Every tag in the output is one of the tree's own.
+        preg_match_all('~</?([a-z]+)~', $tree, $tags);
+        $this->assertSame([], array_diff($tags[1], ['div', 'details', 'summary', 'span']));
+    }
+
+    /**
+     * @throws JsonException
+     */
+    public function testJsonEncodedTwiceIsShownAsAString(): void {
+        $json = json_encode('{"html":"<a href=\"\/x\">x<\/a>"}', JSON_THROW_ON_ERROR);
+
+        $this->assertNull(Value::jsonTree($json));
+        $this->assertStringNotContainsString('<a ', (string) Value::format($json)[0]);
+    }
+
+    public function testJsonScalarIsNotATree(): void {
+        $this->assertNull(Value::jsonTree('"a string"'));
+        $this->assertNull(Value::jsonTree('12'));
+    }
+
+    /**
+     * @throws JsonException
+     */
+    public function testBigJsonIsOnlyPrettyPrinted(): void {
+        $json = json_encode(range(1, Value::TREE_LIMIT), JSON_THROW_ON_ERROR);
+
+        $this->assertNull(Value::jsonTree($json));
+        $this->assertStringStartsWith('<pre class="json-code">', Value::format($json)[0]);
     }
 
     public function testHexDump(): void {
@@ -141,5 +214,59 @@ final class ValueTest extends TestCase {
     #[DataProvider('decodeProvider')]
     public function testDecode(string $expected, string $value, string $encoder): void {
         $this->assertSame($expected, Value::converter($value, $encoder, 'view'));
+    }
+
+    public function testIsEditable(): void {
+        $this->assertTrue(Value::isEditable('plain text, čšž'));
+        $this->assertTrue(Value::isEditable("tabs\tand\nnew lines"));
+        $this->assertFalse(Value::isEditable("\x00\x01\xff\xfe"));
+        // Compressed bytes are binary, but the form decompresses them with the converter.
+        $this->assertFalse(Value::isEditable((string) gzcompress('text')));
+        $this->assertTrue(Value::isEditable((string) gzcompress('text'), 'gzcompress'));
+    }
+
+    public function testUnserializeArray(): void {
+        $this->assertSame('{"a":1,"b":[2,3]}', Value::unserialize(serialize(['a' => 1, 'b' => [2, 3]])));
+    }
+
+    /**
+     * @throws JsonException
+     */
+    public function testUnserializeObjectWithoutCreatingIt(): void {
+        UnserializeProbe::$woken = false;
+        $object = new UnserializeProbe();
+        $object->self = $object;
+
+        $this->assertSame(
+            ['__class' => UnserializeProbe::class, 'visible' => 1, 'self' => '*RECURSION*'],
+            json_decode((string) Value::unserialize(serialize($object)), true, 512, JSON_THROW_ON_ERROR),
+        );
+        $this->assertFalse(UnserializeProbe::$woken);
+    }
+
+    public function testUnserializeProtectedAndPrivateProperties(): void {
+        $serialized = 'O:3:"Foo":3:{s:1:"a";i:1;s:4:"'."\0*\0".'b";i:2;s:6:"'."\0Foo\0".'c";i:3;}';
+
+        $this->assertSame('{"__class":"Foo","a":1,"b":2,"c":3}', Value::unserialize($serialized));
+    }
+
+    public function testUnserializeIgnoresOtherValues(): void {
+        $this->assertNull(Value::unserialize('hello'));
+        $this->assertNull(Value::unserialize(serialize(false)));
+        $this->assertNull(Value::unserialize(serialize(5)));
+        $this->assertNull(Value::unserialize('a:1:{broken'));
+        $this->assertNull(Value::json('scalar'));
+    }
+}
+
+final class UnserializeProbe {
+    public static bool $woken = false;
+
+    public int $visible = 1;
+
+    public ?UnserializeProbe $self = null;
+
+    public function __wakeup(): void {
+        self::$woken = true;
     }
 }

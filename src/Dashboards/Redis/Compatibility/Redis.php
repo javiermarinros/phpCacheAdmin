@@ -86,6 +86,16 @@ class Redis extends \Redis implements RedisCompatibilityInterface {
         }
     }
 
+    public function noTouch(): void {
+        try {
+            $this->rawcommand('CLIENT', 'NO-TOUCH', 'ON');
+        } catch (RedisException) {
+            // Older than 7.2.
+        }
+
+        $this->clearLastError();
+    }
+
     public function getType(string|int $type): string {
         return $this->data_types[$type] ?? 'unknown';
     }
@@ -136,13 +146,12 @@ class Redis extends \Redis implements RedisCompatibilityInterface {
 
         $iterator = null;
 
+        // Whole batches, cheaper than a count() per key.
         while (false !== ($scan = $this->scan($iterator, $pattern, $count))) {
-            foreach ($scan as $key) {
-                $keys[] = $key;
+            array_push($keys, ...$scan);
 
-                if (count($keys) >= $limit) {
-                    return $keys;
-                }
+            if (count($keys) >= $limit) {
+                return array_slice($keys, 0, $limit);
             }
         }
 
@@ -150,22 +159,65 @@ class Redis extends \Redis implements RedisCompatibilityInterface {
     }
 
     /**
-     * @return array{0: string, 1: array<int, string>}
+     * @return iterable<string, array<int, string>>
      *
      * @throws RedisException
      */
-    public function scanStep(string $pattern, int $count, string $cursor): array {
-        $iterator = $cursor === '0' ? null : (int) $cursor;
-        $keys = $this->scan($iterator, $pattern, $count);
+    public function scanBatches(string $pattern, int $count, ?string $type = null, string $cursor = '0'): iterable {
+        do {
+            $args = ['SCAN', $cursor, 'MATCH', $pattern, 'COUNT', (string) $count, ...($type !== null ? ['TYPE', $type] : [])];
+            $reply = $this->rawcommand(...$args);
 
-        return [(string) ($iterator ?? 0), is_array($keys) ? $keys : []];
+            if (!is_array($reply) || !isset($reply[0], $reply[1]) || !is_array($reply[1])) {
+                return;
+            }
+
+            $cursor = (string) $reply[0];
+
+            yield $cursor => $reply[1];
+        } while ($cursor !== '0');
+    }
+
+    /**
+     * @return iterable<int, array<int|string, string>>
+     *
+     * @throws RedisException
+     */
+    public function collectionScan(string $type, string $key, int $count): iterable {
+        $iterator = null;
+
+        do {
+            $batch = $type === 'hash' ? $this->hscan($key, $iterator, null, $count) : $this->sscan($key, $iterator, null, $count);
+
+            if (is_array($batch) && $batch !== []) {
+                yield $batch;
+            }
+        } while ($batch !== false && $iterator !== null && (string) $iterator !== '0');
     }
 
     /**
      * @throws RedisException
      */
-    public function listRem(string $key, string $value, int $count): int {
-        return $this->lrem($key, $value, $count);
+    public function listRemoveIndex(string $key, int $index, string $sha1 = ''): int {
+        [$script, $args] = $this->listRemoveScript($index, $sha1);
+
+        return (int) $this->eval($script, [$key, ...$args], 1);
+    }
+
+    /**
+     * Raw, phpredis has copy() only since 6.0.
+     *
+     * @throws RedisException
+     */
+    public function copyKey(string $key, string $target): bool {
+        $this->clearLastError();
+        $reply = $this->rawcommand('COPY', $key, $target);
+
+        if ($reply === false && ($error = $this->getLastError()) !== null) {
+            throw new RedisException($error);
+        }
+
+        return (int) $reply === 1;
     }
 
     /**
@@ -285,20 +337,25 @@ class Redis extends \Redis implements RedisCompatibilityInterface {
     /**
      * @param array<int, string> $keys
      *
+     * @return array<int|string, int>
+     *
+     * @throws RedisException
+     */
+    public function memoryUsage(array $keys): array {
+        return $this->usageResults($keys, $this->eval($this->memoryUsageScript(), $keys, count($keys)));
+    }
+
+    /**
+     * @param array<int, string> $keys
+     *
      * @return array<string, mixed>
      *
      * @throws RedisException
      */
     public function pipelineKeys(array $keys, bool $access = false): array {
-        $lua_script = file_get_contents(__DIR__.'/get_key_info.lua');
+        $script_sha = $this->keyInfoSha(fn (string $script): mixed => $this->script('load', $script));
 
-        if ($lua_script === false) {
-            return [];
-        }
-
-        $script_sha = $this->script('load', $lua_script);
-
-        if (!$script_sha) {
+        if ($script_sha === null) {
             return [];
         }
 
@@ -467,8 +524,8 @@ class Redis extends \Redis implements RedisCompatibilityInterface {
     /**
      * @throws RedisException
      */
-    public function jsonSet(string $key, mixed $value): bool {
-        $raw = $this->rawcommand('JSON.SET', $key, '$', $value);
+    public function jsonSet(string $key, mixed $path): bool {
+        $raw = $this->rawcommand('JSON.SET', $key, '$', $path);
 
         return $raw === true || $raw === 'OK';
     }

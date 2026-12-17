@@ -12,6 +12,7 @@ use Iterator;
 use JsonException;
 use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
+use ReflectionException;
 use RobiNN\Pca\Config;
 use RobiNN\Pca\Dashboards\DashboardException;
 use RobiNN\Pca\Dashboards\Memcached\MemcachedDashboard;
@@ -21,6 +22,8 @@ use RobiNN\Pca\Dashboards\Memcached\PHPMem;
 use RobiNN\Pca\Helpers;
 use RobiNN\Pca\Http;
 use RobiNN\Pca\Template;
+use RobiNN\Pca\Value;
+use Tests\Request;
 use Tests\TestCase;
 
 final class MemcachedTest extends TestCase {
@@ -41,9 +44,9 @@ final class MemcachedTest extends TestCase {
     }
 
     protected function tearDown(): void {
-        $_GET = [];
-        $_POST = [];
-        $_FILES = [];
+        Request::get([]);
+        Request::post([]);
+        Request::files([]);
         putenv('PCA_CONSOLE');
         putenv('PCA_MEMCACHEDOPTIONS_BLOCKEDCOMMANDS');
         Config::reset();
@@ -81,7 +84,7 @@ final class MemcachedTest extends TestCase {
      * @throws MemcachedException|JsonException
      */
     public function testAjaxPanels(): void {
-        $_GET['panels'] = '';
+        Request::setGet('panels', '');
 
         $panels = $this->dashboard->ajax();
 
@@ -96,8 +99,8 @@ final class MemcachedTest extends TestCase {
         $key = 'pu:test:ajax:view';
         $this->memcached->set($key, 'view-data');
 
-        $_GET['view'] = 'key';
-        $_GET['key'] = $key;
+        Request::setGet('view', 'key');
+        Request::setGet('key', $key);
 
         $rendered = $this->dashboard->ajax();
 
@@ -114,8 +117,8 @@ final class MemcachedTest extends TestCase {
         $key = 'pu:test:ajax';
         $this->memcached->set($key, 'data');
 
-        $_GET['delete'] = '';
-        $_POST['delete'] = json_encode(base64_encode($key), JSON_THROW_ON_ERROR);
+        Request::setGet('delete', '');
+        Request::setPost('delete', json_encode(base64_encode($key), JSON_THROW_ON_ERROR));
         $this->setCsrfToken(false);
 
         $this->assertSame(Helpers::alert('Invalid CSRF token.', 'error'), $this->dashboard->ajax());
@@ -131,8 +134,8 @@ final class MemcachedTest extends TestCase {
         $key = 'pu:test:ajax';
         $this->memcached->set($key, 'data');
 
-        $_GET['delete'] = '';
-        $_POST['delete'] = json_encode(base64_encode($key), JSON_THROW_ON_ERROR);
+        Request::setGet('delete', '');
+        Request::setPost('delete', json_encode(base64_encode($key), JSON_THROW_ON_ERROR));
         $this->setCsrfToken();
 
         $this->assertSame(
@@ -257,9 +260,9 @@ final class MemcachedTest extends TestCase {
     public function testSaveKey(): void {
         $key = 'pu-test-save';
 
-        $_POST['key'] = $key;
-        $_POST['value'] = 'test-value';
-        $_POST['encoder'] = 'none';
+        Request::setPost('key', $key);
+        Request::setPost('value', 'test-value');
+        Request::setPost('encoder', 'none');
 
         Http::stopRedirect();
         $this->dashboard->saveKey();
@@ -283,7 +286,7 @@ final class MemcachedTest extends TestCase {
         $key = 'pu:colon:search-key';
         $this->memcached->set($key, 'data');
 
-        $_GET['s'] = 'pu:colon';
+        Request::setGet('s', 'pu:colon');
         $lines = $this->dashboard->getAllKeys();
 
         $this->assertCount(1, $lines);
@@ -385,8 +388,8 @@ final class MemcachedTest extends TestCase {
      * @throws JsonException
      */
     private function consoleAjax(string $command): array {
-        $_GET['console'] = '';
-        $_POST['command'] = $command;
+        Request::setGet('console', '');
+        Request::setPost('command', $command);
 
         return $this->ajaxJson();
     }
@@ -566,6 +569,8 @@ final class MemcachedTest extends TestCase {
         yield 'slab rebalancing' => ['slabs automove 1'];
         yield 'lru tuning' => ['lru mode flat'];
         yield 'log verbosity' => ['verbosity 2'];
+        yield 'crawler off' => ['lru_crawler disable'];
+        yield 'crawler sleep' => ['lru_crawler sleep 0'];
     }
 
     /**
@@ -578,7 +583,7 @@ final class MemcachedTest extends TestCase {
         $this->setCsrfToken();
         $this->assertSame('The console is disabled.', $this->consoleAjax('version')['error']);
 
-        $_GET['tab'] = 'console';
+        Request::setGet('tab', 'console');
         $rendered = (new MemcachedDashboard(new Template()))->dashboard();
 
         $this->assertStringNotContainsString('>Console<', $rendered);
@@ -596,8 +601,8 @@ final class MemcachedTest extends TestCase {
             $this->consoleAjax($command);
         }
 
-        unset($_POST['command']);
-        $_GET['history'] = '';
+        Request::unsetPost('command');
+        Request::setGet('history', '');
 
         $this->assertSame(['version', 'stats'], $this->ajaxJson()['history']);
     }
@@ -606,8 +611,8 @@ final class MemcachedTest extends TestCase {
      * @throws JsonException
      */
     public function testConsoleHistoryWithInvalidCsrf(): void {
-        $_GET['console'] = '';
-        $_GET['history'] = '';
+        Request::setGet('console', '');
+        Request::setGet('history', '');
         $this->setCsrfToken(false);
 
         $this->assertSame('Invalid CSRF token.', $this->ajaxJson()['error']);
@@ -660,7 +665,44 @@ final class MemcachedTest extends TestCase {
         $this->assertSame(203, $analysis['summary']['analyzed']);
         $this->assertSame(2, $analysis['summary']['namespaces']);
         $this->assertSame(202, $analysis['summary']['no_expiry']['count']);
-        $this->assertCount(4, $analysis['tiles']);
+        $this->assertCount(5, $analysis['tiles']);
+
+        $this->memcached->flush();
+    }
+
+    /**
+     * @throws MemcachedException
+     */
+    public function testAnalysisNeverReadKeys(): void {
+        $this->skipBelowMemcached('1.6.0', 'The fetched flag');
+
+        $analysis = $this->runAnalysis();
+
+        // Nothing has read the keys, and the analysis itself must not either.
+        $this->assertSame(203, $analysis['summary']['never_read']['count']);
+
+        $this->memcached->set('pu-analysis:read', 'value');
+        $this->memcached->runCommand('get pu-analysis:read');
+
+        $analysis = $this->dashboard->analyzeKeys($this->memcached->getKeys());
+
+        $this->assertSame(203, $analysis['summary']['never_read']['count']);
+        $this->assertSame(204, $analysis['summary']['analyzed']);
+
+        $this->memcached->flush();
+    }
+
+    /**
+     * @throws MemcachedException
+     */
+    public function testAnalysisSkipsExpiredKeys(): void {
+        $this->runAnalysis();
+
+        // On a later server clock the key with a 300 s TTL is gone.
+        $analysis = $this->dashboard->analyzeKeys($this->memcached->getKeys(), $this->memcached->serverTime() + 400);
+
+        $this->assertSame(202, $analysis['summary']['analyzed']);
+        $this->assertSame(1, $analysis['summary']['expired']);
 
         $this->memcached->flush();
     }
@@ -721,7 +763,7 @@ final class MemcachedTest extends TestCase {
     public function testGetAllKeysTableView(): void {
         $this->memcached->set('pu-test-table1', 'value1');
         $this->memcached->set('pu-test-table2', 'value2');
-        $_GET['s'] = 'pu-test-table';
+        Request::setGet('s', 'pu-test-table');
 
         $result = $this->dashboard->getAllKeys();
 
@@ -756,7 +798,7 @@ final class MemcachedTest extends TestCase {
     public function testKeysTableViewDecodesKeys(): void {
         $key = 'pu-test-decode:a&b%c+d/é';
         $this->memcached->set($key, 'value');
-        $_GET['s'] = 'pu-test-decode';
+        Request::setGet('s', 'pu-test-decode');
 
         $result = $this->dashboard->keysTableView($this->dashboard->getAllKeys());
 
@@ -775,7 +817,7 @@ final class MemcachedTest extends TestCase {
         $this->memcached->set('pu-test-tree1:sub1', 'value1');
         $this->memcached->set('pu-test-tree1:sub2', 'value2');
         $this->memcached->set('pu-test-tree2', 'value3');
-        $_GET['s'] = 'pu-test-tree';
+        Request::setGet('s', 'pu-test-tree');
 
         $result = $this->dashboard->getAllKeys();
 
@@ -845,13 +887,13 @@ final class MemcachedTest extends TestCase {
         $tmp_file_path = tempnam(sys_get_temp_dir(), 'pu-');
         file_put_contents($tmp_file_path, $exported_json);
 
-        $_FILES['import'] = [
+        Request::setFile('import', [
             'name'     => 'test_import.json',
             'type'     => 'application/json',
             'tmp_name' => $tmp_file_path,
             'error'    => UPLOAD_ERR_OK,
             'size'     => filesize($tmp_file_path),
-        ];
+        ]);
 
         Http::stopRedirect();
 
@@ -868,6 +910,395 @@ final class MemcachedTest extends TestCase {
         }
 
         unlink($tmp_file_path);
+    }
+
+    /**
+     * @throws MemcachedException
+     * @throws ReflectionException
+     */
+    public function testExportAndImportKeepFlags(): void {
+        $key = 'pu:mem:flags';
+        $this->memcached->set($key, 'a:0:{}', 0, 4);
+        Request::setGet('s', 'pu:mem:flags');
+        Request::setGet('export_btn', '1');
+
+        $exported = Helpers::export(
+            [['key' => urlencode($key), 'ttl' => -1]],
+            'memcached_backup',
+            fn (string $key): ?array => $this->callPrivate($this->dashboard, 'exportValue', urldecode($key)),
+            true
+        );
+
+        $this->assertStringContainsString('"flags":4', (string) $exported);
+
+        $this->memcached->delete($key);
+
+        $tmp_file_path = (string) tempnam(sys_get_temp_dir(), 'pu-');
+        file_put_contents($tmp_file_path, (string) $exported);
+        Request::setFile('import', ['name' => 'i.json', 'type' => 'application/json', 'tmp_name' => $tmp_file_path, 'error' => UPLOAD_ERR_OK, 'size' => filesize($tmp_file_path)]);
+
+        Helpers::import(
+            fn (string $key): bool => $this->memcached->exists($key),
+            fn (string $key, string $value, int $ttl, array $data = []): bool => $this->memcached->set(urldecode($key), base64_decode($value), $ttl, (int) ($data['flags'] ?? 0)),
+            true
+        );
+
+        $this->assertSame(4, $this->memcached->getItem($key)['flags'] ?? null);
+
+        $this->memcached->delete($key);
+        unlink($tmp_file_path);
+    }
+
+    /**
+     * @param array<string, string> $filters
+     *
+     * @return array<int, string> Matching keys.
+     *
+     * @throws MemcachedException
+     */
+    private function filteredKeys(array $filters): array {
+        Request::get($filters);
+
+        $keys = array_map(fn (string $line): string => urldecode((string) $this->memcached->parseLine($line)['key']), $this->dashboard->getAllKeys());
+        sort($keys);
+
+        return $keys;
+    }
+
+    /**
+     * @throws MemcachedException
+     */
+    public function testKeyFilters(): void {
+        $this->skipBelowMemcached('1.5.19', 'Key filters');
+
+        $this->memcached->set('pu-filter:small', 'x');
+        $this->memcached->set('pu-filter:big', str_repeat('x', 5000));
+        $this->memcached->set('pu-filter:ttl', 'x', 60);
+        $this->memcached->set('pu-filter:read', 'x');
+        $this->memcached->runCommand('get pu-filter:read');
+        $this->memcached->set('other:pu-filter', 'x');
+
+        $this->assertSame(['other:pu-filter', 'pu-filter:big', 'pu-filter:read', 'pu-filter:small', 'pu-filter:ttl'], $this->filteredKeys(['s' => 'pu-filter']));
+        $this->assertSame(['pu-filter:big', 'pu-filter:read', 'pu-filter:small', 'pu-filter:ttl'], $this->filteredKeys(['s' => 'pu-filter:', 'match' => 'prefix']));
+        $this->assertSame(['pu-filter:big', 'pu-filter:small'], $this->filteredKeys(['s' => '^pu-filter:(big|small)$', 'match' => 'regex']));
+        $this->assertSame(['pu-filter:big'], $this->filteredKeys(['s' => 'pu-filter', 'minsize' => '1000']));
+        $this->assertSame(['pu-filter:ttl'], $this->filteredKeys(['s' => 'pu-filter', 'expin' => '120']));
+        $this->assertSame(['other:pu-filter', 'pu-filter:big', 'pu-filter:read', 'pu-filter:small'], $this->filteredKeys(['s' => 'pu-filter', 'noexp' => 'on']));
+
+        if (version_compare($this->memcached->version(), '1.6.0', '>=')) {
+            $this->assertNotContains('pu-filter:read', $this->filteredKeys(['s' => 'pu-filter', 'nf' => 'on']));
+            $this->assertContains('pu-filter:small', $this->filteredKeys(['s' => 'pu-filter', 'nf' => 'on']));
+        }
+
+        $this->memcached->flush();
+    }
+
+    /**
+     * @throws MemcachedException
+     */
+    public function testInvalidRegexMatchesNothing(): void {
+        $this->memcached->set('pu-regex', 'x');
+
+        $this->assertSame([], $this->filteredKeys(['s' => '(', 'match' => 'regex']));
+
+        $this->memcached->delete('pu-regex');
+    }
+
+    /**
+     * @throws MemcachedException
+     * @throws ReflectionException
+     */
+    public function testNamespaceView(): void {
+        $this->skipBelowMemcached('1.5.19', 'Namespace view');
+
+        for ($i = 0; $i < 4; $i++) {
+            $this->memcached->set('pu-ns:user:'.$i, 'x');
+        }
+
+        $this->memcached->set('pu-ns:cache:page:1', str_repeat('x', 3000));
+        $this->memcached->set('pu-ns:config', 'x');
+
+        // A metadump has no cursor, one request reads the whole level.
+        $data = $this->dashboard->namespaceStep('pu-ns', 500);
+        $namespaces = array_column($data['namespaces'], null, 'name');
+
+        $this->assertSame('0', $data['cursor']);
+        $this->assertSame(4, $namespaces['user']['count']);
+        $this->assertFalse($namespaces['user']['nested']);
+        $this->assertTrue($namespaces['cache']['nested']);
+        $this->assertGreaterThan(3000, $namespaces['cache']['size']);
+        $this->assertSame([['pu-ns:config', $data['direct']['size']]], $data['keys']);
+
+        Request::get(['minsize' => '1000']);
+        $this->assertSame(['cache'], array_column($this->dashboard->namespaceStep('pu-ns', 500)['namespaces'], 'name'));
+
+        Request::get([]);
+        $this->assertSame(['cursor' => '0', 'deleted' => 4], $this->callPrivate($this->dashboard, 'deleteNamespaceStep', 'pu-ns:user'));
+        $this->assertFalse($this->memcached->exists('pu-ns:user:0'));
+        $this->assertTrue($this->memcached->exists('pu-ns:config'));
+
+        $this->memcached->flush();
+    }
+
+    /**
+     * @throws MemcachedException
+     * @throws ReflectionException
+     */
+    public function testDeleteMatchingKeys(): void {
+        $this->skipBelowMemcached('1.5.19', 'Key filters');
+
+        for ($i = 0; $i < 30; $i++) {
+            $this->memcached->set('pu-bulk:'.$i, 'x');
+        }
+
+        $this->memcached->set('pu-keep', 'x');
+
+        Request::get(['s' => 'pu-bulk:', 'match' => 'prefix']);
+
+        $this->assertStringContainsString('30 matching keys have been deleted', (string) $this->callPrivate($this->dashboard, 'deleteMatchingKeys'));
+        $this->assertFalse($this->memcached->exists('pu-bulk:0'));
+        $this->assertFalse($this->memcached->exists('pu-bulk:29'));
+        $this->assertTrue($this->memcached->exists('pu-keep'));
+
+        $this->memcached->delete('pu-keep');
+    }
+
+    /**
+     * @throws MemcachedException
+     * @throws ReflectionException
+     */
+    public function testDeleteMatchingKeysNeedsAFilter(): void {
+        $this->memcached->set('pu-keep', 'x');
+
+        $this->assertStringContainsString('Set a search or a filter first', (string) $this->callPrivate($this->dashboard, 'deleteMatchingKeys'));
+        $this->assertTrue($this->memcached->exists('pu-keep'));
+
+        $this->memcached->delete('pu-keep');
+    }
+
+    /**
+     * @throws MemcachedException
+     */
+    public function testGetItem(): void {
+        $key = 'pu-item';
+        $this->memcached->set($key, "multi\r\nEND\r\nline", 120, 52);
+
+        $item = $this->memcached->getItem($key);
+
+        $this->assertNotNull($item);
+        $this->assertSame("multi\r\nEND\r\nline", $item['value']);
+        $this->assertSame(52, $item['flags']);
+        $this->assertGreaterThan(110, $item['exp']);
+        $this->assertNull($this->memcached->getItem('pu-item-missing'));
+
+        $this->memcached->delete($key);
+    }
+
+    /**
+     * @throws MemcachedException
+     */
+    public function testViewingAKeyDoesNotMarkItAsFetched(): void {
+        $this->skipBelowMemcached('1.6.0', 'Meta commands');
+
+        $key = 'pu-not-fetched';
+        $this->memcached->set($key, 'value');
+
+        Request::setGet('view', 'key');
+        Request::setGet('key', $key);
+        $this->dashboard->ajax();
+        $this->memcached->exists($key);
+        $this->memcached->get($key);
+
+        $this->assertFalse($this->memcached->getKeyMeta($key)['fetch']);
+
+        $this->memcached->runCommand('get '.$key);
+
+        $this->assertTrue($this->memcached->getKeyMeta($key)['fetch']);
+
+        $this->memcached->delete($key);
+    }
+
+    /**
+     * @throws MemcachedException
+     */
+    public function testTouch(): void {
+        $key = 'pu-touch';
+        $this->memcached->set($key, 'value', 60);
+
+        $this->assertTrue($this->memcached->touch($key, 500));
+        $this->assertGreaterThan(400, $this->memcached->getKeyMeta($key)['exp']);
+        $this->assertSame('value', $this->memcached->get($key));
+
+        $this->assertTrue($this->memcached->touch($key, 0));
+        $this->assertSame(-1, $this->memcached->getKeyMeta($key)['exp']);
+        $this->assertFalse($this->memcached->touch('pu-touch-missing', 10));
+
+        $this->memcached->delete($key);
+    }
+
+    /**
+     * @throws MemcachedException
+     */
+    public function testChangeTtlInKeyView(): void {
+        $key = 'pu-change-ttl';
+        $this->memcached->set($key, 'value');
+
+        Request::setGet('view', 'key');
+        Request::setGet('key', $key);
+        Request::setPost('change_ttl', '');
+        Request::setPost('ttl', '300');
+        $this->setCsrfToken();
+        Http::stopRedirect();
+
+        $this->dashboard->ajax();
+
+        $this->assertGreaterThan(200, $this->memcached->getKeyMeta($key)['exp']);
+
+        $this->memcached->delete($key);
+    }
+
+    /**
+     * Memcached reads an expiration over 30 days as a timestamp, a long TTL must not expire the key at once.
+     *
+     * @throws MemcachedException
+     */
+    public function testLongTtl(): void {
+        $key = 'pu-long-ttl';
+        $ttl = 40 * 86400;
+        $this->memcached->set($key, 'value', $ttl);
+
+        $this->assertTrue($this->memcached->exists($key));
+        $this->assertGreaterThan($ttl - 10, $this->memcached->getKeyMeta($key)['exp']);
+
+        $this->memcached->delete($key);
+    }
+
+    /**
+     * @throws MemcachedException
+     */
+    public function testDeleteMany(): void {
+        $keys = [];
+
+        for ($i = 0; $i < 1200; $i++) {
+            $keys[] = 'pu-many:'.$i;
+            $this->memcached->set('pu-many:'.$i, 'x');
+        }
+
+        $this->assertSame(1200, $this->memcached->deleteMany($keys));
+        $this->assertFalse($this->memcached->exists('pu-many:0'));
+        $this->assertFalse($this->memcached->exists('pu-many:1199'));
+        $this->assertTrue($this->memcached->isConnected());
+    }
+
+    /**
+     * @param array<string, mixed> $post
+     *
+     * @throws MemcachedException
+     */
+    private function saveForm(array $post): bool {
+        Request::post(array_merge(['encoder' => 'none', 'expire' => '0'], $post));
+        Http::stopRedirect();
+
+        return $this->dashboard->saveKey();
+    }
+
+    /**
+     * @throws MemcachedException
+     */
+    public function testNewKeyDoesNotOverwriteAnExistingKey(): void {
+        $this->memcached->set('pu-new-exists', 'original');
+
+        $this->assertFalse($this->saveForm(['key' => 'pu-new-exists', 'old_key' => '', 'value' => 'new']));
+        $this->assertSame('original', $this->memcached->get('pu-new-exists'));
+
+        $this->memcached->delete('pu-new-exists');
+    }
+
+    /**
+     * @throws MemcachedException
+     */
+    public function testRenameDoesNotOverwriteAnExistingKey(): void {
+        $this->memcached->set('pu-rename-a', 'a');
+        $this->memcached->set('pu-rename-b', 'b');
+
+        $this->assertFalse($this->saveForm(['key' => 'pu-rename-b', 'old_key' => 'pu-rename-a', 'value' => 'a']));
+        $this->assertSame('a', $this->memcached->get('pu-rename-a'));
+        $this->assertSame('b', $this->memcached->get('pu-rename-b'));
+
+        $this->memcached->delete('pu-rename-a');
+        $this->memcached->delete('pu-rename-b');
+    }
+
+    /**
+     * @throws MemcachedException
+     */
+    public function testRenameToAFreeName(): void {
+        $this->memcached->set('pu-rename-old', 'value');
+
+        $this->assertTrue($this->saveForm(['key' => 'pu-rename-new', 'old_key' => 'pu-rename-old', 'value' => 'value']));
+        $this->assertSame('value', $this->memcached->get('pu-rename-new'));
+        $this->assertFalse($this->memcached->exists('pu-rename-old'));
+
+        $this->memcached->delete('pu-rename-new');
+    }
+
+    /**
+     * @throws MemcachedException
+     */
+    public function testEditIsRefusedWhenTheValueChanged(): void {
+        $this->memcached->set('pu-edit-changed', 'opened');
+        $checksum = Value::checksum('opened');
+        $this->memcached->set('pu-edit-changed', 'changed by someone else');
+
+        $this->assertFalse($this->saveForm(['key' => 'pu-edit-changed', 'old_key' => 'pu-edit-changed', 'value' => 'mine', 'checksum' => $checksum]));
+        $this->assertSame('changed by someone else', $this->memcached->get('pu-edit-changed'));
+
+        $this->memcached->delete('pu-edit-changed');
+    }
+
+    /**
+     * @throws MemcachedException
+     */
+    public function testSaveKeyKeepsFlags(): void {
+        $key = 'pu-save-flags';
+
+        Request::post(['key' => $key, 'value' => 'a:0:{}', 'encoder' => 'none', 'flags' => '4', 'expire' => '0']);
+
+        Http::stopRedirect();
+        $this->dashboard->saveKey();
+
+        $this->assertSame(4, $this->memcached->getItem($key)['flags'] ?? null);
+
+        $this->memcached->delete($key);
+    }
+
+    /**
+     * @throws MemcachedException
+     * @throws ReflectionException
+     */
+    public function testEditFormDecompressesAndDropsTheCompressionBits(): void {
+        $key = 'pu-form-compressed';
+        $original = str_repeat('compress me ', 50);
+        $this->memcached->set($key, pack('V', strlen($original)).gzcompress($original), 0, 4 | 16 | 32);
+
+        Request::setGet('form', 'edit');
+        Request::setGet('key', $key);
+
+        $form = (string) $this->callPrivate($this->dashboard, 'form');
+
+        $this->assertStringContainsString(trim($original), $form);
+        $this->assertMatchesRegularExpression('/name="flags"[^>]*value="4"/', $form);
+
+        $this->memcached->delete($key);
+    }
+
+    public function testReadableStats(): void {
+        $stats = $this->dashboard->readableStats(['limit_maxbytes' => 67_108_864, 'uptime' => 90061, 'curr_items' => 5, 'bytes' => 10]);
+
+        $this->assertStringContainsString('67108864 (', (string) $stats['limit_maxbytes']);
+        $this->assertStringContainsString('1 day 1 hour 1 minute 1 second', (string) $stats['uptime']);
+        $this->assertSame(5, $stats['curr_items']);
+        $this->assertSame(10, $stats['bytes']);
     }
 
     public function testParseConnections(): void {
@@ -899,7 +1330,7 @@ final class MemcachedTest extends TestCase {
      * @throws MemcachedException
      */
     public function testConnectionsTab(): void {
-        $_GET['tab'] = 'connections';
+        Request::setGet('tab', 'connections');
 
         $rendered = $this->dashboard->dashboard();
 
@@ -978,7 +1409,7 @@ final class MemcachedTest extends TestCase {
 
         exec(sprintf('%s -r %s > /dev/null 2>&1 &', escapeshellarg(PHP_BINARY), escapeshellarg('use '.PHPMem::class.'; '.$script)));
 
-        $logs = $this->dashboard->captureLogs(['fetchers', 'mutations'], 2, 100);
+        $logs = $this->dashboard->captureLogs(['fetchers', 'mutations'], 1, 100);
 
         $this->assertNotEmpty($logs);
 
@@ -1036,7 +1467,7 @@ final class MemcachedTest extends TestCase {
      * @throws JsonException
      */
     public function testWatcherAjaxWithoutModes(): void {
-        $_GET['watcher'] = '';
+        Request::setGet('watcher', '');
         $this->setCsrfToken();
 
         $this->assertSame('Pick at least one thing to watch.', $this->ajaxJson()['error']);
@@ -1046,8 +1477,8 @@ final class MemcachedTest extends TestCase {
      * @throws JsonException
      */
     public function testWatcherAjaxWithInvalidCsrf(): void {
-        $_GET['watcher'] = '';
-        $_POST['modes'] = 'mutations';
+        Request::setGet('watcher', '');
+        Request::setPost('modes', 'mutations');
         $this->setCsrfToken(false);
 
         $this->assertSame('Invalid CSRF token.', $this->ajaxJson()['error']);
@@ -1059,10 +1490,10 @@ final class MemcachedTest extends TestCase {
     public function testWatcherAjaxCapture(): void {
         $this->skipBelowMemcached('1.4.26', 'Watchers');
 
-        $_GET['watcher'] = '';
+        Request::setGet('watcher', '');
         // Only known names are watched, the rest is dropped.
-        $_POST['modes'] = 'mutations,rm -rf';
-        $_POST['window'] = 1;
+        Request::setPost('modes', 'mutations,rm -rf');
+        Request::setPost('window', 1);
         $this->setCsrfToken();
 
         $data = $this->ajaxJson();
@@ -1077,7 +1508,7 @@ final class MemcachedTest extends TestCase {
     public function testWatcherTab(): void {
         $this->skipBelowMemcached('1.4.26', 'Watchers');
 
-        $_GET['tab'] = 'watcher';
+        Request::setGet('tab', 'watcher');
 
         $rendered = $this->dashboard->dashboard();
 
@@ -1095,5 +1526,161 @@ final class MemcachedTest extends TestCase {
 
     public function testOkTerminatesAShortReply(): void {
         $this->assertTrue($this->memcached->isEndOfResponse('OK'));
+    }
+
+    /**
+     * A textarea would replace the bytes that are not text, saving would corrupt the value.
+     *
+     * @throws MemcachedException
+     * @throws ReflectionException
+     */
+    public function testBinaryValueCannotBeEdited(): void {
+        $key = 'pu-binary';
+        $this->memcached->set($key, "\x00\x01\xff\xfe binary \x80");
+
+        Request::get(['view' => 'key', 'key' => $key]);
+        $view = $this->dashboard->ajax();
+
+        $this->assertStringContainsString('Binary value, it cannot be edited as text.', $view);
+        $this->assertStringNotContainsString('form=edit', $view);
+
+        Request::get(['form' => 'edit', 'key' => $key]);
+        $form = (string) $this->callPrivate($this->dashboard, 'form');
+
+        $this->assertStringContainsString('This value is binary data', $form);
+        $this->assertStringNotContainsString('<textarea', $form);
+
+        $this->memcached->delete($key);
+    }
+
+    /**
+     * @throws MemcachedException
+     */
+    public function testAnalysisDistributions(): void {
+        $this->skipBelowMemcached('1.6.0', 'Flags and slab classes in the metadump');
+
+        $this->runAnalysis();
+        $this->memcached->set('pu-analysis:flagged', 'a:0:{}', 0, 4);
+        $analysis = $this->dashboard->analyzeKeys($this->memcached->getKeys());
+
+        $this->assertSame(204, array_sum(array_column($analysis['sizes'], 'count')));
+        $this->assertSame(0, $this->findRow($analysis['sizes'], '1 MB +')['count']); // nothing is that big
+        $this->assertSame(1, $this->findRow($analysis['flags'], '4')['count']);
+        $this->assertStringContainsString('PHP serialized', (string) $this->findRow($analysis['flags'], '4')['meaning']);
+        $this->assertSame(204, array_sum(array_column($analysis['classes'], 'count')));
+        $this->assertSame('pu-analysis', $analysis['namespaces_count'][0]['name']);
+
+        $this->memcached->flush();
+    }
+
+    public function testCommandsData(): void {
+        $info = [
+            'cmd_get' => 1000, 'get_hits' => 900, 'get_misses' => 100, 'delete_hits' => 0, 'delete_misses' => 0, 'incr_hits' => 3, 'incr_misses' => 1, 'decr_hits' => 0, 'decr_misses' => 0, 'cmd_set' => 0,
+        ];
+
+        $data = $this->dashboard->commandsData($info, null);
+        $this->assertSame(['cmd_get', 'cmd_set', 'get_hits', 'get_misses', 'delete_hits', 'delete_misses', 'incr_hits', 'incr_misses', 'decr_hits', 'decr_misses'], array_column($data['counters'], 'name'));
+        $this->assertSame(5, $data['zero']);
+        $this->assertEqualsWithDelta(90.0, $data['ratios']['get']['ratio'], 0.001);
+        $this->assertNull($data['ratios']['get']['recent']); // no refresh yet
+        $this->assertNull($data['ratios']['delete']['ratio']);
+        $this->assertSame(['incr'], array_column($data['ratios']['others'], 'name'));
+        $this->assertSame(['decr'], $data['ratios']['idle']); // cas and touch are not in the stats
+
+        // Since the previous refresh: 30 hits and 10 misses per second, the busiest counter fills the bar.
+        $data = $this->dashboard->commandsData($info, ['get_hits' => 30.0, 'get_misses' => 10.0, 'cmd_get' => 40.0]);
+        $this->assertEqualsWithDelta(75.0, $data['ratios']['get']['recent'], 0.001);
+        $this->assertEqualsWithDelta(100.0, $data['counters'][0]['share'], 0.001);
+        $this->assertEqualsWithDelta(75.0, $data['counters'][2]['share'], 0.001);
+    }
+
+    public function testServerFeatures(): void {
+        $available = static fn (array $features): array => array_column($features, 'available', 'label');
+
+        $old = $available($this->dashboard->serverFeatures('1.4.20', false));
+        $this->assertFalse($old['Key list']);
+        $this->assertFalse($old['Meta commands']);
+        $this->assertTrue($old['Connections']);
+        $this->assertFalse($old['Watcher']);
+
+        $new = $this->dashboard->serverFeatures('1.6.30', true);
+        $this->assertNotContains(false, $available($new));
+        $this->assertStringContainsString('deletions', (string) array_column($new, 'note', 'label')['Watcher']);
+    }
+
+    public function testSlabClasses(): void {
+        $slabs = ['5' => ['chunk_size' => 240, 'total_pages' => 1, 'used_chunks' => 10, 'total_chunks' => 4369], '1' => ['chunk_size' => 96, 'total_pages' => 0]];
+        $items = ['5' => ['number' => 10, 'number_hot' => 2, 'number_warm' => 3, 'number_cold' => 5, 'mem_requested' => 2000, 'evicted' => 1]];
+
+        $classes = $this->dashboard->slabClasses($slabs, $items);
+
+        $this->assertSame([1, 5], array_column($classes, 'id'));
+        $this->assertSame(400, $classes[1]['wasted']); // 10 used chunks of 240 bytes for 2000 bytes of items, not the free chunks
+        $this->assertSame(0, $classes[0]['wasted']);
+        $this->assertSame([2, 3, 5], [$classes[1]['hot'], $classes[1]['warm'], $classes[1]['cold']]);
+    }
+
+    /**
+     * @throws MemcachedException
+     */
+    public function testSlabsItemsAndCommandsTabs(): void {
+        $this->memcached->set('pu-tabs', 'x');
+        $this->memcached->get('pu-tabs');
+
+        $tabs = [
+            'slabs'          => 'Wasted in used chunks',
+            'items'          => 'LRU per slab class',
+            'commands_stats' => 'Hide counters at zero',
+            'connections'    => 'Filter by client address',
+            'moreinfo'       => 'Detected features',
+        ];
+
+        foreach ($tabs as $tab => $text) {
+            Request::setGet('tab', $tab);
+            $this->assertStringContainsString($text, $this->dashboard->dashboard(), $tab);
+        }
+
+        // The Commands tab reloads only its table.
+        Request::get(['ajax' => '', 'commands' => '', 'tab' => 'commands_stats']);
+        $table = $this->dashboard->ajax();
+        $this->assertStringContainsString('cmd_get', $table);
+        $this->assertStringNotContainsString('Hide counters at zero', $table);
+
+        $this->memcached->delete('pu-tabs');
+    }
+
+    public function testCommandRates(): void {
+        [$rates, $baseline] = $this->dashboard->ratesSince(['get' => 1000], 100, null, 1000.0);
+        $this->assertNull($rates);
+        $this->assertTrue($baseline);
+
+        $previous = ['time' => 1000.0, 'uptime' => 100, 'counts' => ['get' => 1000], 'rates' => null];
+        [$rates, $baseline] = $this->dashboard->ratesSince(['get' => 1500], 110, $previous, 1010.0);
+        $this->assertEqualsWithDelta(50.0, $rates['get'] ?? 0, 0.001);
+        $this->assertTrue($baseline);
+
+        // Too soon after the previous sample, its rates are kept and so is the baseline.
+        [$rates, $baseline] = $this->dashboard->ratesSince(['get' => 1501], 110, ['rates' => ['get' => 50.0]] + $previous, 1000.2);
+        $this->assertEqualsWithDelta(50.0, $rates['get'] ?? 0, 0.001);
+        $this->assertFalse($baseline);
+
+        // After a restart the counters start again, there is nothing to compare with.
+        [$rates] = $this->dashboard->ratesSince(['get' => 5], 3, $previous, 1010.0);
+        $this->assertNull($rates);
+    }
+
+    /**
+     * @throws ReflectionException
+     */
+    public function testConnectionsSummary(): void {
+        $tab = $this->callPrivate($this->dashboard, 'connectionsTab');
+
+        $this->assertIsArray($tab);
+        $this->assertArrayHasKey('states', $tab);
+        $this->assertSame(count($tab['connections']), array_sum($tab['states']));
+        $this->assertLessThanOrEqual(count($tab['connections']), array_sum($tab['hosts'])); // the top 10 hosts
+        $this->assertSame('10.0.0.5', $this->callPrivate($this->dashboard, 'connectionHost', ['addr' => 'tcp:10.0.0.5:51234']));
+        $this->assertSame('::1', $this->callPrivate($this->dashboard, 'connectionHost', ['addr' => 'tcp6:[::1]:51234']));
+        $this->assertSame('unix:/tmp/m.sock', $this->callPrivate($this->dashboard, 'connectionHost', ['addr' => 'unix:/tmp/m.sock']));
     }
 }

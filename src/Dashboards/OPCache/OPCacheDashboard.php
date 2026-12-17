@@ -12,12 +12,13 @@ use RobiNN\Pca\Csrf;
 use RobiNN\Pca\Dashboards\DashboardException;
 use RobiNN\Pca\Dashboards\DashboardInterface;
 use RobiNN\Pca\Dashboards\RemoteServersTrait;
+use RobiNN\Pca\Dashboards\TabsTrait;
 use RobiNN\Pca\Helpers;
-use RobiNN\Pca\Http;
 use RobiNN\Pca\Template;
 
 class OPCacheDashboard implements DashboardInterface {
     use OPCacheTrait;
+    use TabsTrait;
     use RemoteServersTrait;
 
     public function __construct(private readonly Template $template) {
@@ -53,39 +54,23 @@ class OPCacheDashboard implements DashboardInterface {
     }
 
     public function ajax(): string {
-        if (isset($_GET['panels'])) {
-            try {
-                $this->loadRemote('opcache');
-            } catch (DashboardException $e) {
-                return Helpers::getPanelsJson(['error' => $e->getMessage()]);
-            }
+        return Helpers::route([
+            'panels'    => function (): string {
+                try {
+                    $this->loadRemote('opcache');
+                } catch (DashboardException $e) {
+                    return Helpers::getPanelsJson(['error' => $e->getMessage()]);
+                }
 
-            return Helpers::getPanelsJson($this->getPanelsData());
-        }
-
-        if ((isset($_GET['deleteall']) || isset($_GET['delete'])) && $this->isRemote()) {
-            return $this->remoteActionError();
-        }
-
-        if (isset($_GET['deleteall'])) {
-            if (!Csrf::validateToken(Http::post('csrf_token', ''))) {
-                return Helpers::alert('Invalid CSRF token.', 'error');
-            }
-
-            if (opcache_reset()) {
-                return Helpers::alert('Cache has been cleaned.', 'success');
-            }
-        }
-
-        if (isset($_GET['delete'])) {
-            if (!Csrf::validateToken(Http::post('csrf_token', ''))) {
-                return Helpers::alert('Invalid CSRF token.', 'error');
-            }
-
-            return Helpers::deleteKey(static fn (string $key): bool => opcache_invalidate($key, true));
-        }
-
-        return '';
+                return Helpers::getPanelsJson($this->getPanelsData());
+            },
+            'deleteall' => fn (): string => $this->localOnly(fn (): string => Csrf::protect(
+                static fn (): string => opcache_reset() ? Helpers::alert('Cache has been cleaned.', 'success') : ''
+            )),
+            'delete'    => fn (): string => $this->localOnly(fn (): string => Csrf::protect(
+                static fn (): string => Helpers::deleteKey(static fn (string $key): bool => opcache_invalidate($key, true))
+            )),
+        ]);
     }
 
     public function dashboard(): string {
@@ -94,7 +79,7 @@ class OPCacheDashboard implements DashboardInterface {
         try {
             $this->loadRemote('opcache', $this->scriptsFlag());
 
-            // Not in the constructor, all dashboards are constructed on every page, and this may be a request to another server.
+            // Not in the constructor, every dashboard is constructed on every page.
             if (!$this->preloadIsConfigured()) {
                 unset($this->tabs['preload']);
             }
@@ -112,8 +97,6 @@ class OPCacheDashboard implements DashboardInterface {
         $this->template->addGlobal('ajax_panels', true);
         $this->template->addGlobal('side', Helpers::panels($this->getPanelsData()));
 
-        $tabs = $this->template->render('components/tabs', ['links' => $this->tabs, 'main' => true,]);
-
-        return $tabs.$this->mainDashboard();
+        return $this->renderTabs().$this->mainDashboard();
     }
 }

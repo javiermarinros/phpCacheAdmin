@@ -38,14 +38,14 @@ final class AuthSetupTest extends TestCase {
         }
 
         $_SESSION['csrf_token'] = 'pu-test-csrf';
-        $_POST = ['csrf_token' => 'pu-test-csrf'];
+        Request::post(['csrf_token' => 'pu-test-csrf']);
     }
 
     protected function tearDown(): void {
         parent::tearDown();
 
         Config::reset();
-        $_POST = [];
+        Request::post([]);
         unset($_SESSION['csrf_token'], $_SESSION['pca_auth_user']);
 
         foreach ((array) glob($this->dir.'/*') as $file) {
@@ -65,9 +65,9 @@ final class AuthSetupTest extends TestCase {
      * @throws JsonException
      */
     private function save(string $user = 'admin', string $password = 'test-pass-123', ?string $repeat = null): array {
-        $_POST['authuser'] = $user;
-        $_POST['authpassword'] = $password;
-        $_POST['authpassword2'] = $repeat ?? $password;
+        Request::setPost('authuser', $user);
+        Request::setPost('authpassword', $password);
+        Request::setPost('authpassword2', $repeat ?? $password);
 
         return (array) json_decode(AuthSetup::handle(), true, 512, JSON_THROW_ON_ERROR);
     }
@@ -173,7 +173,7 @@ final class AuthSetupTest extends TestCase {
     public function testInvalidUsernameIsRejected(): void {
         $this->config('');
 
-        $this->assertArrayHasKey('error', $this->save("admin' => 'x", 'test-pass-123'));
+        $this->assertArrayHasKey('error', $this->save("admin' => 'x"));
         $this->assertSame([], $this->written()['authusers']);
     }
 
@@ -182,7 +182,7 @@ final class AuthSetupTest extends TestCase {
      */
     public function testInvalidCsrfTokenIsRejected(): void {
         $this->config('');
-        $_POST['csrf_token'] = 'wrong';
+        Request::setPost('csrf_token', 'wrong');
 
         $this->assertSame('Invalid CSRF token.', $this->save()['error']);
     }
@@ -216,8 +216,8 @@ final class AuthSetupTest extends TestCase {
         $result = $this->save();
 
         $this->assertArrayHasKey('error', $result);
-        $this->assertStringContainsString("'authusers' => [", (string) $result['snippet']);
-        $this->assertStringContainsString("'admin' =>", (string) $result['snippet']);
+        $this->assertStringContainsString("'authusers' => [", $result['snippet']);
+        $this->assertStringContainsString("'admin' =>", $result['snippet']);
     }
 
     /**

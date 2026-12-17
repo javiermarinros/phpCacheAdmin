@@ -21,9 +21,7 @@ use RobiNN\Pca\Dashboards\RemoteClient;
 use Throwable;
 
 /**
- * Settings changed in the UI, saved to a file that is loaded over config.php. ENV variables still win.
- *
- * Off unless 'settings' => true (PCA_SETTINGS=true).
+ * Settings saved from the UI over config.php, ENV variables still win, enabled with 'settings' => true.
  */
 class Settings {
     /**
@@ -33,22 +31,20 @@ class Settings {
      */
     public const OPTIONS = [
         'general'          => [
-            'readonly'       => ['type' => 'bool', 'label' => 'Read-only', 'default' => false, 'help' => 'Block all destructive actions (deleting, editing, consoles, ...).'],
-            'console'        => ['type' => 'bool', 'label' => 'Consoles', 'default' => true],
-            'keymodal'       => ['type' => 'bool', 'label' => 'Open keys in a modal', 'default' => false],
-            'listview'       => ['type' => 'select', 'label' => 'Key list view', 'default' => 'table', 'options' => ['table' => 'Table', 'tree' => 'Tree', 'namespaces' => 'Namespaces']],
-            'nsperpage'      => ['type' => 'int', 'label' => 'Namespaces per page', 'default' => 100, 'min' => 1, 'max' => 1000],
-            'nstitlekeys'    => ['type' => 'int', 'label' => 'Namespace key names', 'default' => 25, 'min' => 0, 'max' => 1000, 'help' => 'Namespaces with up to this many direct keys list their names on hover.'],
-            'timezone'       => ['type' => 'timezone', 'label' => 'Timezone', 'default' => '', 'placeholder' => 'Automatic'],
-            'timeformat'     => ['type' => 'text', 'label' => 'Time format', 'default' => 'd. m. Y H:i:s', 'help' => 'PHP date() format.'],
-            'decimalsep'     => ['type' => 'text', 'label' => 'Decimal separator', 'default' => ',', 'max' => 3, 'raw' => true],
-            'thousandssep'   => ['type' => 'text', 'label' => 'Thousands separator', 'default' => ' ', 'max' => 3, 'raw' => true],
-            'sortthreshold'  => ['type' => 'int', 'label' => 'Sort threshold', 'default' => 100_000, 'min' => 0, 'help' => 'Above this many keys a column sort only orders the current page. 0 disables the limit.'],
-            'panelrefresh'   => ['type' => 'int', 'label' => 'Panels refresh (s)', 'default' => 30, 'min' => 1, 'max' => 3600],
-            'metricsrefresh' => ['type' => 'int', 'label' => 'Metrics refresh (s)', 'default' => 60, 'min' => 1, 'max' => 3600],
-            'metricstab'     => ['type' => 'select', 'label' => 'Default metrics range', 'default' => '1d', 'options' => ['1h' => 'Last hour', '1d' => 'Last day', '1w' => 'Last week', '1m' => 'Last month']],
-            'liverefresh'    => ['type' => 'int', 'label' => 'Live mode interval (s)', 'default' => 2, 'min' => 1, 'max' => 60],
-            'metricsmaxage'  => ['type' => 'int', 'label' => 'Keep metrics (days)', 'default' => 30, 'min' => 0, 'max' => 3650, 'help' => '0 keeps everything.'],
+            'readonly'       => ['type' => 'bool', 'label' => 'Read-only', 'default' => false, 'section' => 'Access', 'help' => 'Block all destructive actions (deleting, editing, consoles, ...).'],
+            'console'        => ['type' => 'bool', 'label' => 'Consoles', 'default' => true, 'section' => 'Access'],
+            'keymodal'       => ['type' => 'bool', 'label' => 'Open keys in a modal', 'default' => false, 'section' => 'Keys'],
+            'listview'       => ['type' => 'select', 'label' => 'Key list view', 'default' => 'table', 'section' => 'Keys', 'options' => ['table' => 'Table', 'tree' => 'Tree', 'namespaces' => 'Namespaces']],
+            'sortthreshold'  => ['type' => 'int', 'label' => 'Sort threshold', 'default' => 100_000, 'section' => 'Keys', 'min' => 0, 'help' => 'Above this many keys a column sort only orders the current page. 0 disables the limit.'],
+            'timezone'       => ['type' => 'timezone', 'label' => 'Timezone', 'default' => '', 'section' => 'Formatting', 'placeholder' => 'Automatic'],
+            'timeformat'     => ['type' => 'text', 'label' => 'Time format', 'default' => 'd. m. Y H:i:s', 'section' => 'Formatting', 'help' => 'PHP date() format.'],
+            'decimalsep'     => ['type' => 'text', 'label' => 'Decimal separator', 'default' => ',', 'section' => 'Formatting', 'max' => 3, 'raw' => true],
+            'thousandssep'   => ['type' => 'text', 'label' => 'Thousands separator', 'default' => ' ', 'section' => 'Formatting', 'max' => 3, 'raw' => true],
+            'panelrefresh'   => ['type' => 'int', 'label' => 'Panels refresh (s)', 'default' => 30, 'section' => 'Refresh and metrics', 'min' => 1, 'max' => 3600],
+            'liverefresh'    => ['type' => 'int', 'label' => 'Live mode interval (s)', 'default' => 2, 'section' => 'Refresh and metrics', 'min' => 1, 'max' => 60],
+            'metricsrefresh' => ['type' => 'int', 'label' => 'Metrics refresh (s)', 'default' => 60, 'section' => 'Refresh and metrics', 'min' => 1, 'max' => 3600],
+            'metricstab'     => ['type' => 'select', 'label' => 'Default metrics range', 'default' => '1d', 'section' => 'Refresh and metrics', 'options' => ['1h' => 'Last hour', '1d' => 'Last day', '1w' => 'Last week', '1m' => 'Last month']],
+            'metricsmaxage'  => ['type' => 'int', 'label' => 'Keep metrics (days)', 'default' => 30, 'section' => 'Refresh and metrics', 'min' => 0, 'max' => 3650, 'help' => '0 keeps everything.'],
         ],
         'redisoptions'     => [
             'client'          => ['type' => 'select', 'label' => 'Client', 'default' => '', 'options' => ['' => 'Automatic', 'redis' => 'phpredis', 'predis' => 'Predis']],
@@ -64,7 +60,13 @@ class Settings {
         'apcu'             => [
             'separator' => ['type' => 'text', 'label' => 'Tree view separator', 'default' => ':', 'max' => 10, 'raw' => true],
         ],
+        'defaulttabs'      => [], // Filled from the tabs of the enabled dashboards, see fields().
     ];
+
+    /**
+     * @var array<string, string>
+     */
+    private const COLOR_OPTIONS = ['' => 'None', 'red' => 'Red', 'orange' => 'Orange', 'amber' => 'Amber', 'green' => 'Green', 'teal' => 'Teal', 'blue' => 'Blue', 'violet' => 'Violet', 'pink' => 'Pink', 'gray' => 'Gray'];
 
     /**
      * Fields of one server per list.
@@ -89,6 +91,8 @@ class Settings {
             'separator'        => ['type' => 'text', 'label' => 'Tree view separator', 'placeholder' => ':', 'max' => 10, 'raw' => true],
             'authfile'         => ['type' => 'text', 'label' => 'Password file', 'help' => 'E.g. a Docker secret, used instead of the password.'],
             'ssl'              => ['type' => 'json', 'label' => 'SSL options (JSON)', 'placeholder' => '{"cafile": "ca.pem", "verify_peer": true}'],
+            'color'            => ['type' => 'select', 'label' => 'Color', 'options' => self::COLOR_OPTIONS, 'help' => 'Marks the server, e.g. red for production.'],
+            'readonly'         => ['type' => 'bool', 'label' => 'Read-only server'],
         ],
         'memcached'     => [
             'name'      => ['type' => 'text', 'label' => 'Name', 'placeholder' => 'Localhost'],
@@ -97,6 +101,8 @@ class Settings {
             'path'      => ['type' => 'text', 'label' => 'Unix socket', 'placeholder' => '/var/run/memcached/memcached.sock'],
             'separator' => ['type' => 'text', 'label' => 'Tree view separator', 'placeholder' => ':', 'max' => 10, 'raw' => true],
             'extension' => ['type' => 'bool', 'label' => 'Use the Memcached extension for get/set'],
+            'color'     => ['type' => 'select', 'label' => 'Color', 'options' => self::COLOR_OPTIONS, 'help' => 'Marks the server, e.g. red for production.'],
+            'readonly'  => ['type' => 'bool', 'label' => 'Read-only server'],
         ],
         'remoteservers' => [
             'name'    => ['type' => 'text', 'label' => 'Name'],
@@ -108,7 +114,7 @@ class Settings {
     ];
 
     /**
-     * Tabs of the modal with their option group and server list, shown when one of the dashboards is enabled (none = always).
+     * Modal tabs with their option group and server list, shown when one of the dashboards is enabled.
      *
      * @var array<string, array{title: string, dashboards: array<int, class-string>, options: ?string, list: ?string}>
      */
@@ -118,6 +124,7 @@ class Settings {
         'memcached'     => ['title' => 'Memcached', 'dashboards' => [MemcachedDashboard::class], 'options' => 'memcachedoptions', 'list' => 'memcached'],
         'apcu'          => ['title' => 'APCu', 'dashboards' => [APCuDashboard::class], 'options' => 'apcu', 'list' => null],
         'remoteservers' => ['title' => 'Remote servers', 'dashboards' => [OPCacheDashboard::class, APCuDashboard::class, RealpathDashboard::class], 'options' => null, 'list' => 'remoteservers'],
+        'defaulttabs'   => ['title' => 'Default tabs', 'dashboards' => [RedisDashboard::class, MemcachedDashboard::class, OPCacheDashboard::class, APCuDashboard::class, RealpathDashboard::class], 'options' => 'defaulttabs', 'list' => null],
     ];
 
     /**
@@ -217,14 +224,16 @@ class Settings {
     /**
      * Data for the modal. Secrets are never sent to the browser, only whether they are set.
      *
+     * @param array<string, DashboardInterface> $dashboards The enabled dashboards by key, for their tabs.
+     *
      * @return array<string, mixed>
      */
-    public static function view(): array {
+    public static function view(array $dashboards = []): array {
         $tabs = self::enabledTabs();
         $options = [];
 
         foreach (array_filter(array_column($tabs, 'options')) as $group) {
-            foreach (self::OPTIONS[$group] as $key => $field) {
+            foreach (self::fields($group, $dashboards) as $key => $field) {
                 $value = $group === 'general' ? Config::get($key, $field['default']) : Config::get($group.'.'.$key, $field['default']);
 
                 $options[$group][$key] = $field + [
@@ -268,7 +277,7 @@ class Settings {
     }
 
     /**
-     * @param array<string, DashboardInterface> $dashboards The enabled dashboards by key, used to test a connection.
+     * @param array<string, DashboardInterface> $dashboards The enabled dashboards by key, used to test a connection and for their tabs.
      */
     public static function handle(array $dashboards = []): string {
         if (!headers_sent()) {
@@ -301,7 +310,7 @@ class Settings {
 
         $file = self::file(Config::base());
         $errors = [];
-        $saved = self::build($input, self::read($file), $errors);
+        $saved = self::build($input, self::read($file), $errors, $dashboards);
 
         if ($errors !== []) {
             return Helpers::ajaxJson(['errors' => $errors]);
@@ -317,18 +326,19 @@ class Settings {
     /**
      * Validated input as the content of the settings file. Only values that differ from config.php are kept.
      *
-     * @param array<string, mixed> $input
-     * @param array<string, mixed> $current The settings file as it is now.
-     * @param array<int, string>   $errors
+     * @param array<string, mixed>              $input
+     * @param array<string, mixed>              $current    The settings file as it is now.
+     * @param array<int, string>                $errors
+     * @param array<string, DashboardInterface> $dashboards The enabled dashboards by key, for their tabs.
      *
      * @return array<string, mixed>
      */
-    public static function build(array $input, array $current, array &$errors): array {
+    public static function build(array $input, array $current, array &$errors, array $dashboards = []): array {
         $saved = $current;
         $tabs = self::enabledTabs();
 
         foreach (array_filter(array_column($tabs, 'options')) as $group) {
-            ['set' => $set, 'drop' => $drop] = self::buildOptions($group, is_array($input[$group] ?? null) ? $input[$group] : [], $errors);
+            ['set' => $set, 'drop' => $drop] = self::buildOptions($group, is_array($input[$group] ?? null) ? $input[$group] : [], $errors, $dashboards);
 
             if ($group === 'general') {
                 $saved = array_diff_key(array_replace($saved, $set), $drop);
@@ -364,21 +374,22 @@ class Settings {
     }
 
     /**
-     * Options of one group that differ from config.php (set, a null removes the value) and the ones that match it (drop).
+     * Options of one group that differ from config.php (set) and the ones that match it (drop).
      *
-     * @param array<string, mixed> $values
-     * @param array<int, string>   $errors
+     * @param array<string, mixed>              $values
+     * @param array<int, string>                $errors
+     * @param array<string, DashboardInterface> $dashboards
      *
      * @return array{set: array<string, mixed>, drop: array<string, true>}
      */
-    private static function buildOptions(string $group, array $values, array &$errors): array {
+    private static function buildOptions(string $group, array $values, array &$errors, array $dashboards): array {
         $base = Config::base();
         $base_values = $group === 'general' ? $base : (array) ($base[$group] ?? []);
         $set = [];
         $drop = [];
         $ignored = [];
 
-        foreach (self::OPTIONS[$group] as $key => $field) {
+        foreach (self::fields($group, $dashboards) as $key => $field) {
             if (!array_key_exists($key, $values) || self::envVar($group, $key) !== null) {
                 continue;
             }
@@ -458,9 +469,7 @@ class Settings {
      */
     private static function connect(string $list, array $server, array $dashboards): string {
         if ($list === 'remoteservers') {
-            $php = (new RemoteClient($server))->fetch('realpath')['php'] ?? null;
-
-            return 'Connected'.(is_scalar($php) ? ', PHP '.$php : '').'.';
+            return 'Connected, '.RemoteClient::summary((new RemoteClient($server))->fetch('realpath')).'.';
         }
 
         $dashboard = $dashboards[$list] ?? null;
@@ -482,7 +491,7 @@ class Settings {
     }
 
     /**
-     * The server the row was before the change, for the secrets left untouched and the options that the modal does not show.
+     * The server before the change, for untouched secrets and options the modal does not show.
      *
      * @param array<int, mixed> $existing
      *
@@ -751,6 +760,29 @@ class Settings {
         }
 
         return null;
+    }
+
+    /**
+     * Fields of an option group, the default tabs come from the dashboards.
+     *
+     * @param array<string, DashboardInterface> $dashboards
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    private static function fields(string $group, array $dashboards): array {
+        if ($group !== 'defaulttabs') {
+            return self::OPTIONS[$group];
+        }
+
+        $fields = [];
+
+        foreach ($dashboards as $key => $dashboard) {
+            if (method_exists($dashboard, 'getTabs')) {
+                $fields[$key] = ['type' => 'select', 'label' => $dashboard->dashboardInfo()['title'], 'default' => '', 'options' => ['' => 'First tab'] + $dashboard->getTabs()];
+            }
+        }
+
+        return $fields;
     }
 
     /**

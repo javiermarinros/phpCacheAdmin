@@ -12,12 +12,6 @@ use JsonException;
 
 class Helpers {
     /**
-     * Direct keys sent with each batch of the namespace view: a level with this many or fewer opens its list of direct
-     * keys at once, without a second scan.
-     */
-    public const NAMESPACE_DIRECT_KEYS = 150;
-
-    /**
      * @param string $icon Icon name from `assets/icons/`, custom path or svg code.
      */
     public static function svg(string $icon, ?int $size = 16, ?string $class = null): string {
@@ -68,6 +62,16 @@ class Helpers {
         $template->addGlobal('alerts', $alert);
 
         return $alert;
+    }
+
+    /**
+     * A save the form refuses: the error is shown and the form stays, with what was typed.
+     */
+    public static function formError(string $message): bool {
+        Http::stopRedirect();
+        self::alert($message, 'error');
+
+        return false;
     }
 
     /**
@@ -147,8 +151,8 @@ class Helpers {
     }
 
     /**
-     * @param callable(string): bool              $exists
-     * @param callable(string, string, int): bool $store
+     * @param callable(string): bool                                    $exists
+     * @param callable(string, string, int, array<string, mixed>): bool $store The whole entry is passed last, e.g. for the Memcached flags.
      *
      * @return array{imported: int, skipped: int, failed: int, error: ?string}
      */
@@ -189,7 +193,7 @@ class Helpers {
                 continue;
             }
 
-            if ($store((string) $data['key'], (string) $data['value'], (int) $data['ttl'])) {
+            if ($store((string) $data['key'], (string) $data['value'], (int) $data['ttl'], $data)) {
                 $result['imported']++;
             } else {
                 $result['failed']++;
@@ -257,6 +261,7 @@ class Helpers {
 
     /**
      * @param array<int, mixed> $keys
+     * @param callable          $value Returns the value, or an array with the value and more fields for the entry.
      */
     public static function export(array $keys, string $filename, callable $value, bool $tests = false): ?string {
         $json = [];
@@ -270,11 +275,12 @@ class Helpers {
             $ttl = $key['info']['ttl'] ?? $key['ttl'] ?? 0;
             $ttl = is_int($ttl) ? $ttl : 0;
 
-            $json[] = [
-                'key'   => $key['key'],
-                'ttl'   => $ttl === -1 ? 0 : $ttl,
-                'value' => $val,
+            $entry = [
+                'key' => $key['key'],
+                'ttl' => $ttl === -1 ? 0 : $ttl,
             ];
+
+            $json[] = is_array($val) ? $entry + $val : $entry + ['value' => $val];
         }
 
         try {
@@ -345,7 +351,37 @@ class Helpers {
             }
         }
 
-        return $html;
+        return Template::get()->render('partials/side_panels', ['panels' => $html]);
+    }
+
+    /**
+     * Colors a server can be marked with, e.g. red for production.
+     *
+     * @var array<string, string>
+     */
+    public const SERVER_COLORS = [
+        'red'    => '#ef4444',
+        'orange' => '#f97316',
+        'amber'  => '#f59e0b',
+        'green'  => '#22c55e',
+        'teal'   => '#14b8a6',
+        'blue'   => '#3b82f6',
+        'violet' => '#8b5cf6',
+        'pink'   => '#ec4899',
+        'gray'   => '#6b7280',
+    ];
+
+    /**
+     * A named color or a hex code from the server's 'color' option, null when it is not valid.
+     */
+    public static function serverColor(mixed $color): ?string {
+        if (!is_string($color) || $color === '') {
+            return null;
+        }
+
+        $color = strtolower(trim($color));
+
+        return self::SERVER_COLORS[$color] ?? (preg_match('/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/', $color) === 1 ? $color : null);
     }
 
     /**
@@ -368,7 +404,7 @@ class Helpers {
     }
 
     /**
-     * The column and direction picked in the table header, and the globals the header needs to render itself.
+     * The sort column and direction, also set as template globals.
      *
      * @return array{0: string, 1: string}
      */
@@ -384,7 +420,6 @@ class Helpers {
 
     /**
      * Sort the whole list before it is paginated.
-     * Only for values that are already in memory.
      *
      * @param array<int, mixed>                          $items
      * @param array<string, callable(mixed): mixed|true> $columns
@@ -416,9 +451,43 @@ class Helpers {
         }
 
         $values = array_map($getter, $items);
-        array_multisort($values, $dir === 'desc' ? SORT_DESC : SORT_ASC, SORT_NATURAL, $items);
+        $flags = array_filter($values, is_int(...)) === $values ? SORT_NUMERIC : SORT_NATURAL;
+        $dir === 'desc' ? arsort($values, $flags) : asort($values, $flags);
 
-        return $items;
+        $sorted = [];
+
+        foreach ($values as $index => $value) {
+            $sorted[] = $items[$index];
+        }
+
+        return $sorted;
+    }
+
+    /**
+     * The order of sortKeys() from one value per row.
+     *
+     * @param callable(string): (array<int, int|string>|null) $values Values of the sorted column by position, null for an unknown column.
+     *
+     * @return array<int, int>|null Positions in the sorted order, null when the list stays as it is.
+     */
+    public static function sortOrder(callable $values): ?array {
+        [$column, $dir] = self::sortState();
+
+        if (strtolower($dir) === 'none' || strtolower($column) === 'none') {
+            return null;
+        }
+
+        $list = $values($column);
+
+        if ($list === null) {
+            return null;
+        }
+
+        // Like strnatcmp(), equal values keep their order.
+        $list = array_map(strval(...), $list);
+        strtolower($dir) === 'desc' ? arsort($list, SORT_NATURAL) : asort($list, SORT_NATURAL);
+
+        return array_keys($list);
     }
 
     /**
@@ -427,27 +496,23 @@ class Helpers {
      * @return array<int, array<string, mixed>>
      */
     public static function sortKeys(array $keys): array {
-        [$column, $dir] = self::sortState();
+        $order = self::sortOrder(static fn (string $column): array => array_map(static fn (array $key): mixed => $key['info'][$column] ?? '', $keys));
 
-        if (strtolower($dir) === 'none' || strtolower($column) === 'none') {
+        if ($order === null) {
             return $keys;
         }
 
-        usort($keys, static function (array $a, array $b) use ($dir, $column): int {
-            $a_val = (string) ($a['info'][$column] ?? '');
-            $b_val = (string) ($b['info'][$column] ?? '');
-            $comparison = strnatcmp($a_val, $b_val);
+        $sorted = [];
 
-            return strtolower($dir) === 'desc' ? -$comparison : $comparison;
-        });
+        foreach ($order as $i) {
+            $sorted[] = $keys[$i];
+        }
 
-        return $keys;
+        return $sorted;
     }
 
     /**
-     * Build a folder tree for the tree view from a flat list of keys.
-     *
-     * Each item must contain the full key name under 'key'. Everything else ('info', 'items', ...) is copied to the leaf node as is.
+     * Build a folder tree from a flat list of keys, each item needs a 'key', the rest is copied to the leaf.
      *
      * @param array<int, array<string, mixed>> $keys
      * @param callable|null                    $leaf_name Optional formatter for the displayed leaf name.
@@ -513,134 +578,45 @@ class Helpers {
         return $count;
     }
 
-    /**
-     * Whether a key matches a search. Without wildcards it is a case-insensitive substring search,
-     * with them (* or %, any sequence of characters) the whole key must match.
-     */
-    public static function matchSearchPattern(string $key, string $pattern): bool {
-        if ($pattern === '' || $pattern === '*') {
-            return true;
-        }
-
-        if (!str_contains($pattern, '*') && !str_contains($pattern, '%')) {
-            return stripos($key, $pattern) !== false;
-        }
-
-        $regex = str_replace(['\*', '%'], '.*', preg_quote($pattern, '/'));
-
-        return preg_match('/^'.$regex.'$/is', $key) === 1;
-    }
-
-    /**
-     * One request of a namespace delete from the namespace view. The browser repeats it with the returned cursor until
-     * the cursor is '0', then shows the alert.
-     *
-     * @param callable(string, string): array{cursor: string, deleted: int} $delete_step Namespace, cursor => result.
-     */
-    public static function deleteNamespaceAjax(callable $delete_step): string {
-        $namespace = (string) Http::post('deletenamespace', '');
-
-        if ($namespace === '') {
-            return self::alert('No namespace is selected.', 'error');
-        }
-
-        $step = $delete_step($namespace, (string) Http::post('cursor', '0'));
-        $deleted = Http::post('deleted', 0) + $step['deleted'];
-        $done = $step['cursor'] === '0';
-
-        if (!headers_sent()) {
-            header('Content-Type: application/json');
-        }
-
-        return self::ajaxJson([
-            'cursor'  => $step['cursor'],
-            'deleted' => $deleted,
-            'alert'   => $done ? self::alert(sprintf('Deleted %s keys from namespace "%s".', Format::number($deleted), htmlspecialchars($namespace)), 'success') : null,
-        ]);
-    }
-
-    /**
-     * Groups one batch of keys by the next namespace level below a prefix (namespace view).
-     *
-     * The namespace view scans the keys in batches over several requests, so the result has only sums: the browser
-     * adds up the batches, then sorts and pages the namespaces. The key names (shown on hover) are capped at 'nstitlekeys'.
-     *
-     * @param iterable<int|string, int> $keys        Key => size in bytes, only keys inside the prefix.
-     * @param bool                      $direct_keys List every direct key of the level (the browser asks for them
-     *                                               when the direct keys row is opened and the level has more than
-     *                                               NAMESPACE_DIRECT_KEYS), not only the first NAMESPACE_DIRECT_KEYS.
-     *
-     * @return array{
-     *     direct: array{0: int, 1: int, 2: array<int, string>},
-     *     namespaces: array<int, array{0: string, 1: int, 2: int, 3: int, 4: int, 5: array<int, string>}>,
-     *     keys: array<int, array{0: string, 1: int}>,
-     * } direct: [count, size, names]; namespaces: [name, count, size, has children (0/1), direct keys, direct key names];
-     *   keys: [name, size] of the direct keys
-     */
-    public static function namespaceBatch(iterable $keys, string $prefix, string $separator, bool $direct_keys = false): array {
-        $title_keys = (int) Config::get('nstitlekeys', 25);
-        $prefix_len = $prefix !== '' ? strlen($prefix.$separator) : 0;
-
-        $direct = [0, 0, []];
-        $namespaces = [];
-        $list = [];
-
-        foreach ($keys as $key => $size) {
-            $parts = explode($separator, substr((string) $key, $prefix_len), 3);
-
-            // A key without a separator after the prefix is a direct key of this level.
-            if (count($parts) === 1) {
-                $direct[0]++;
-                $direct[1] += $size;
-
-                if (count($direct[2]) < $title_keys) {
-                    $direct[2][] = $parts[0];
-                }
-
-                if ($direct_keys || count($list) < self::NAMESPACE_DIRECT_KEYS) {
-                    $list[] = [$parts[0], $size];
-                }
-
-                continue;
-            }
-
-            $name = $parts[0];
-            $namespaces[$name] ??= [$name, 0, 0, 0, 0, []];
-            $namespaces[$name][1]++;
-            $namespaces[$name][2] += $size;
-
-            if (count($parts) > 2) {
-                $namespaces[$name][3] = 1;
-            } elseif (++$namespaces[$name][4] <= $title_keys) {
-                $namespaces[$name][5][] = $parts[1];
-            }
-        }
-
-        return ['direct' => $direct, 'namespaces' => array_values($namespaces), 'keys' => $list];
-    }
-
-    /**
-     * @param array<string, mixed> $fields
-     * @param array<string, mixed> $item
-     *
-     * @return array<string, mixed>
-     */
-    public static function formatFields(array $fields, array $item): array {
-        $formatted = [];
-
-        // key_name => [label, formatting (number, bytes, seconds, time)]
-        foreach ($fields as $key => [$label, $type]) {
-            $value = $item[$key] ?? 0;
-            $formatted[$label] = $type !== '' ? Format::{$type}($value) : $value;
-        }
-
-        return $formatted;
-    }
-
     public static function snakeCase(string $string): string {
         $string = preg_replace('/[^a-z0-9]+/i', ' ', $string);
 
         return strtolower(str_replace(' ', '_', trim($string)));
+    }
+
+    /**
+     * The error in the format the ajax request expects (namespaces, panels and metrics read JSON).
+     */
+    public static function ajaxError(string $message): string {
+        if (isset($_GET['namespaces']) || isset($_GET['deletenamespace'])) {
+            return KeyNamespaces::error($message);
+        }
+
+        if (isset($_GET['panels']) || isset($_GET['metrics'])) {
+            if (!headers_sent()) {
+                header('Content-Type: application/json');
+            }
+
+            return self::ajaxJson(['error' => $message]);
+        }
+
+        return self::alert($message, 'error');
+    }
+
+    /**
+     * Runs the handler of the first route whose query parameters are all set, so the order matters.
+     *
+     * @param array<string, callable(): string> $routes  Keyed by the parameter, or several joined with a comma.
+     * @param ?callable(): string               $default When no route matches.
+     */
+    public static function route(array $routes, ?callable $default = null): string {
+        foreach ($routes as $params => $handler) {
+            if (array_diff(explode(',', $params), array_keys($_GET)) === []) {
+                return $handler();
+            }
+        }
+
+        return $default !== null ? $default() : '';
     }
 
     /**

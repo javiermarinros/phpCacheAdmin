@@ -18,14 +18,17 @@ trait MemcachedConsole {
     use ConsoleTrait;
 
     /**
-     * Commands that would block the PHP request, hijack the connection, or crash the server.
+     * Commands that would block the PHP request, hijack the connection, crash the server, or retune it (memory, slabs, LRU and its crawler).
      *
      * @var array<int, string>
      */
-    private array $console_blocked = ['WATCH', 'SHUTDOWN', 'CACHE_MEMLIMIT', 'SLABS', 'LRU', 'VERBOSITY'];
+    private array $console_blocked = [
+        'WATCH', 'SHUTDOWN', 'CACHE_MEMLIMIT', 'SLABS', 'LRU', 'VERBOSITY',
+        'LRU_CRAWLER ENABLE', 'LRU_CRAWLER DISABLE', 'LRU_CRAWLER SLEEP', 'LRU_CRAWLER TOCRAWL',
+    ];
 
     /**
-     * Blocked commands the dashboard covers with a tab, so the error can point there instead of being a dead end.
+     * Blocked commands covered by a tab, the error points there.
      *
      * @var array<string, string>
      */
@@ -34,7 +37,7 @@ trait MemcachedConsole {
     ];
 
     /**
-     * Allowed commands whose raw reply the dashboard also renders as a formatted tab, offered after the output.
+     * Allowed commands that also have a formatted tab, linked after the output.
      *
      * @var array<string, string>
      */
@@ -83,7 +86,7 @@ trait MemcachedConsole {
 
             $this->storeConsoleCommand($line);
 
-            // Storage commands need their value on a second line. Let users type it as a "\n" escape.
+            // Storage commands take their value on a second line, typed as a "\n" escape.
             $payload = $this->consolePayload($line);
             $args = preg_split('/\s+/', trim(explode("\r\n", $payload, 2)[0])) ?: [];
 

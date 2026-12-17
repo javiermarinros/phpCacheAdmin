@@ -24,13 +24,13 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        php: [ '8.2', '8.3', '8.4', '8.5' ]
+        php: [ '8.2', '8.3', '8.4', '8.5', '8.6' ]
         stability: [ prefer-stable ]
 
     name: PHP ${{ matrix.php }} (Single-Node)
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
@@ -54,13 +54,13 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        php: [ '8.2', '8.3', '8.4', '8.5' ]
+        php: [ '8.2', '8.3', '8.4', '8.5', '8.6' ]
         stability: [ prefer-stable ]
 
     name: PHP ${{ matrix.php }} (Redis Cluster)
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Redis for Cluster
         run: |
@@ -86,6 +86,7 @@ jobs:
           cluster-enabled yes
           cluster-config-file nodes.conf
           cluster-node-timeout 5000
+          cluster-bus-port-protected-mode no
           appendonly no
           databases 1
           daemonize yes
@@ -122,13 +123,13 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        php: [ '8.2', '8.3', '8.4', '8.5' ]
+        php: [ '8.2', '8.3', '8.4', '8.5', '8.6' ]
         stability: [ prefer-stable ]
 
     name: PHP ${{ matrix.php }} (Redis Sentinel)
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Redis for Sentinel
         run: |
@@ -216,7 +217,7 @@ jobs:
     name: PHP 8.2, phpredis 5.3.7, Redis 4.0, Memcached 1.4 (Minimum)
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup PHP
         uses: shivammathur/setup-php@v2

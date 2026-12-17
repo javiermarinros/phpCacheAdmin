@@ -8,7 +8,9 @@ declare(strict_types=1);
 
 namespace Tests\Dashboards;
 
+use Iterator;
 use JsonException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RobiNN\Pca\Config;
 use RobiNN\Pca\Dashboards\APCu\APCuDashboard;
@@ -18,9 +20,11 @@ use RobiNN\Pca\Dashboards\Realpath\RealpathDashboard;
 use RobiNN\Pca\Dashboards\RemoteClient;
 use RobiNN\Pca\Helpers;
 use RobiNN\Pca\Template;
+use RobiNN\PcaRemote;
+use Tests\Request;
 
 /**
- * The remote server is this PHP through InProcessRemoteClient, so it has to show exactly what the local one does.
+ * The remote server is this PHP (InProcessRemoteClient), it must show what the local one does.
  */
 final class RemoteServersTest extends TestCase {
     private string|false $env_backup = false;
@@ -37,8 +41,8 @@ final class RemoteServersTest extends TestCase {
         putenv($this->env_backup === false ? 'PCA_REMOTESERVERS' : 'PCA_REMOTESERVERS='.$this->env_backup);
         Config::reset();
 
-        $_GET = [];
-        $_POST = [];
+        Request::get([]);
+        Request::post([]);
 
         if (function_exists('apcu_clear_cache')) {
             apcu_clear_cache();
@@ -61,7 +65,7 @@ final class RemoteServersTest extends TestCase {
      * Server 0 is this PHP, server 1 is the remote one from the environment variable.
      */
     private function selectServer(bool $remote): void {
-        $_GET['server'] = $remote ? '1' : '0';
+        Request::setGet('server', $remote ? '1' : '0');
     }
 
     private function apcu(bool $remote): APCuDashboard {
@@ -70,7 +74,7 @@ final class RemoteServersTest extends TestCase {
         return new class(new Template(), $this) extends APCuDashboard {
             public function __construct(Template $template, private readonly RemoteServersTest $test) {
                 parent::__construct($template);
-                unset($_GET['server']);
+                Request::unsetGet('server');
             }
 
             protected function remoteClient(array $server): InProcessRemoteClient {
@@ -85,7 +89,7 @@ final class RemoteServersTest extends TestCase {
         return new class(new Template(), $this) extends OPCacheDashboard {
             public function __construct(Template $template, private readonly RemoteServersTest $test) {
                 parent::__construct($template);
-                unset($_GET['server']);
+                Request::unsetGet('server');
             }
 
             protected function remoteClient(array $server): InProcessRemoteClient {
@@ -100,7 +104,7 @@ final class RemoteServersTest extends TestCase {
         return new class(new Template(), $this) extends RealpathDashboard {
             public function __construct(Template $template, private readonly RemoteServersTest $test) {
                 parent::__construct($template);
-                unset($_GET['server']);
+                Request::unsetGet('server');
             }
 
             protected function remoteClient(array $server): InProcessRemoteClient {
@@ -125,7 +129,7 @@ final class RemoteServersTest extends TestCase {
     }
 
     private function panels(APCuDashboard|OPCacheDashboard|RealpathDashboard $dashboard): string {
-        $_GET['panels'] = '';
+        Request::setGet('panels', '');
 
         // Uptime is counted in seconds, both have to be computed in the same one.
         return preg_replace('~"uptime":\[[^]]*]~', '', $dashboard->ajax()) ?? '';
@@ -204,13 +208,59 @@ final class RemoteServersTest extends TestCase {
     /**
      * @throws DashboardException
      */
-    public function testDifferentProtocol(): void {
+    public function testNewerMajorProtocol(): void {
         $client = $this->client(['name' => 'Remote', 'url' => 'http://remote.test/pca-remote.php']);
-        $client->response = ['protocol' => 999, 'loaded' => true];
+        $client->response = ['protocol' => '999.0', 'loaded' => true];
 
-        $this->expectExceptionObject(new DashboardException('pca-remote.php on Remote is a different version, update it there.'));
+        $this->expectExceptionObject(new DashboardException('pca-remote.php on Remote is newer (protocol 999.0) than this phpCacheAdmin, update phpCacheAdmin.'));
 
         $client->fetch('realpath');
+    }
+
+    /**
+     * @throws DashboardException
+     */
+    public function testOlderMajorProtocol(): void {
+        $client = $this->client(['name' => 'Remote', 'url' => 'http://remote.test/pca-remote.php']);
+        $client->response = ['protocol' => '0.9', 'loaded' => true];
+
+        $this->expectExceptionObject(new DashboardException('pca-remote.php on Remote is too old (protocol 0.9), update it there.'));
+
+        $client->fetch('realpath');
+    }
+
+    /**
+     * @throws DashboardException
+     */
+    public function testMissingProtocol(): void {
+        $client = $this->client(['name' => 'Remote', 'url' => 'http://remote.test/pca-remote.php']);
+        $client->response = ['protocol' => 'one', 'loaded' => true];
+
+        $this->expectExceptionObject(new DashboardException('The response from Remote has no protocol version, update pca-remote.php there.'));
+
+        $client->fetch('realpath');
+    }
+
+    /**
+     * Another minor of the same major works, so does the integer 1 of pca-remote.php before minor versions.
+     *
+     * @throws DashboardException
+     */
+    #[DataProvider('sameMajorProtocols')]
+    public function testSameMajorProtocol(int|string $protocol): void {
+        $client = $this->client(['name' => 'Remote', 'url' => 'http://remote.test/pca-remote.php']);
+        $client->response = ['protocol' => $protocol, 'loaded' => true];
+
+        $this->assertSame($protocol, $client->fetch('realpath')['protocol']);
+    }
+
+    /**
+     * @return Iterator<string, array{int|string}>
+     */
+    public static function sameMajorProtocols(): Iterator {
+        yield 'integer 1' => [1];
+        yield '1.0' => ['1.0'];
+        yield 'newer minor' => ['1.99'];
     }
 
     /**
@@ -275,19 +325,96 @@ final class RemoteServersTest extends TestCase {
         $this->skipWithoutApcu();
 
         apcu_store('pu-remote-key', 'value');
-        $_GET['delete'] = '';
-        $_POST['delete'] = json_encode(base64_encode('pu-remote-key'), JSON_THROW_ON_ERROR);
+        Request::setGet('delete', '');
+        Request::setPost('delete', json_encode(base64_encode('pu-remote-key'), JSON_THROW_ON_ERROR));
 
         $this->assertStringContainsString('A remote server can only be monitored.', $this->apcu(true)->ajax());
         $this->assertTrue(apcu_exists('pu-remote-key'));
+    }
+
+    public function testApcuNamespaceView(): void {
+        $this->skipWithoutApcu();
+
+        apcu_store('pu-ns:user:1', 'x');
+        apcu_store('pu-ns:user:2', 'x');
+        apcu_store('pu-ns:config', 'x');
+
+        // The remote server answers like this one, from the keys of pca-remote.php.
+        Request::get(['tab' => 'keys', 'view' => 'namespaces', 'namespaces' => 'pu-ns']);
+        $local = $this->apcu(false)->ajax();
+        Request::get(['tab' => 'keys', 'view' => 'namespaces', 'namespaces' => 'pu-ns']);
+        $remote = $this->apcu(true)->ajax();
+
+        $this->assertStringContainsString('"name":"user","count":2', $remote);
+        $this->assertSame($local, $remote);
+    }
+
+    public function testApcuNamespaceViewAsksOnlyForSizes(): void {
+        $this->skipWithoutApcu();
+
+        apcu_store('pu-ns:user:1', 'x');
+        apcu_store('pu-other', 'x');
+
+        Request::get(['tab' => 'keys', 'view' => 'namespaces', 'namespaces' => 'pu-ns']);
+        $this->apcu(true)->ajax();
+        $response = $this->lastClient()->fetched('apcu');
+
+        $this->assertSame(['pu-ns:user:1'], array_keys($response['key_sizes']));
+        $this->assertArrayNotHasKey('keys', $response);
+
+        // A filter needs the full entries.
+        Request::get(['tab' => 'keys', 'view' => 'namespaces', 'namespaces' => 'pu-ns', 'minsize' => '1']);
+        $this->apcu(true)->ajax();
+        $this->assertArrayHasKey('keys', $this->lastClient()->fetched('apcu'));
+    }
+
+    public function testApcuNamespaceViewWithAnOlderRemote(): void {
+        $this->skipWithoutApcu();
+
+        apcu_store('pu-ns:user:1', 'x');
+        apcu_store('pu-ns:user:2', 'x');
+        apcu_store('pu-other', 'x');
+
+        Request::get(['tab' => 'keys', 'view' => 'namespaces', 'namespaces' => 'pu-ns']);
+        $dashboard = $this->apcu(true);
+
+        // pca-remote.php before 'fields' and 'prefix' sends every full entry.
+        $old = PcaRemote\section('apcu', ['keys' => '1']);
+        $this->lastClient()->response = ['protocol' => PcaRemote\PROTOCOL, 'php' => PHP_VERSION] + $old;
+
+        $this->assertStringContainsString('"namespaces":[{"name":"user","count":2', $dashboard->ajax());
+    }
+
+    public function testApcuNamespaceViewPage(): void {
+        $this->skipWithoutApcu();
+
+        apcu_store('pu-remote-key', 'value');
+        Request::get(['tab' => 'keys', 'view' => 'namespaces']);
+        $html = $this->apcu(true)->dashboard();
+
+        // No key view and no delete on a remote server, and the page leaves the keys to the namespace requests.
+        $this->assertStringContainsString('data-key-url=""', $html);
+        $this->assertStringNotContainsString('ns-delete', $html);
+        $this->assertArrayNotHasKey('keys', $this->lastClient()->fetched('apcu'));
+    }
+
+    public function testApcuNamespaceIsNotDeleted(): void {
+        $this->skipWithoutApcu();
+
+        apcu_store('pu-ns:user:1', 'x');
+        Request::get(['deletenamespace' => '']);
+        Request::post(['namespace' => 'pu-ns:user']);
+
+        $this->assertStringContainsString('A remote server can only be monitored.', $this->apcu(true)->ajax());
+        $this->assertTrue(apcu_exists('pu-ns:user:1'));
     }
 
     public function testApcuKeyValueIsNotShown(): void {
         $this->skipWithoutApcu();
 
         apcu_store('pu-remote-key', 'pu-secret-value');
-        $_GET['view'] = 'key';
-        $_GET['key'] = 'pu-remote-key';
+        Request::setGet('view', 'key');
+        Request::setGet('key', 'pu-remote-key');
 
         $this->assertStringNotContainsString('pu-secret-value', $this->apcu(true)->dashboard());
     }
@@ -295,7 +422,7 @@ final class RemoteServersTest extends TestCase {
     public function testApcuHealth(): void {
         $this->skipWithoutApcu();
 
-        $_GET['tab'] = 'health';
+        Request::setGet('tab', 'health');
         $local = $this->apcu(false);
         $remote = $this->apcu(true);
         $remote->dashboard(); // Requests the remote server, the checks only read the response.
@@ -315,8 +442,8 @@ final class RemoteServersTest extends TestCase {
         $this->skipWithoutOpcache();
 
         // Not this file, OPcache skips files changed in the last two seconds (opcache.file_update_protection).
-        $_GET['tab'] = 'scripts';
-        $_GET['s'] = 'src/Template.php';
+        Request::setGet('tab', 'scripts');
+        Request::setGet('s', 'src/Template.php');
 
         $this->assertStringContainsString('src/Template.php', $this->opcache(true)->dashboard());
     }
@@ -324,7 +451,7 @@ final class RemoteServersTest extends TestCase {
     public function testOpcacheScriptsTabMakesOneRequest(): void {
         $this->skipWithoutOpcache();
 
-        $_GET['tab'] = 'scripts';
+        Request::setGet('tab', 'scripts');
         $this->opcache(true)->dashboard();
 
         $this->assertSame(1, $this->lastClient()->requests);
@@ -333,7 +460,7 @@ final class RemoteServersTest extends TestCase {
     public function testApcuKeysTabMakesOneRequest(): void {
         $this->skipWithoutApcu();
 
-        $_GET['tab'] = 'keys';
+        Request::setGet('tab', 'keys');
         $this->apcu(true)->dashboard();
 
         $this->assertSame(1, $this->lastClient()->requests);
@@ -348,7 +475,7 @@ final class RemoteServersTest extends TestCase {
     public function testOpcacheIsNotReset(): void {
         $this->skipWithoutOpcache();
 
-        $_GET['deleteall'] = '';
+        Request::setGet('deleteall', '');
 
         $this->assertStringContainsString('A remote server can only be monitored.', $this->opcache(true)->ajax());
     }
@@ -356,17 +483,17 @@ final class RemoteServersTest extends TestCase {
     public function testOpcacheMoreInfoHasNoScripts(): void {
         $this->skipWithoutOpcache();
 
-        $_GET['tab'] = 'scripts';
+        Request::setGet('tab', 'scripts');
         $dashboard = $this->opcache(true);
         $dashboard->dashboard(); // Fetches the scripts first.
 
-        $_GET['tab'] = 'moreinfo';
+        Request::setGet('tab', 'moreinfo');
 
         $this->assertStringNotContainsString('src/Template.php', $dashboard->dashboard());
     }
 
     public function testRealpathHealth(): void {
-        $_GET['tab'] = 'health';
+        Request::setGet('tab', 'health');
         $local = $this->realpath(false);
         $remote = $this->realpath(true);
         $remote->dashboard(); // Requests the remote server, the checks only read the response.
@@ -377,14 +504,14 @@ final class RemoteServersTest extends TestCase {
     }
 
     public function testRealpathEntriesAreListed(): void {
-        realpath(__FILE__); // Puts it in the cache.
-        $_GET['s'] = 'RemoteServersTest';
+        $this->assertNotFalse(realpath(__FILE__)); // Puts it in the cache.
+        Request::setGet('s', 'RemoteServersTest');
 
         $this->assertStringContainsString(basename(__FILE__), $this->realpath(true)->dashboard());
     }
 
     public function testRealpathIsNotCleared(): void {
-        $_GET['deleteall'] = '';
+        Request::setGet('deleteall', '');
 
         $this->assertStringContainsString('A remote server can only be monitored.', $this->realpath(true)->ajax());
     }

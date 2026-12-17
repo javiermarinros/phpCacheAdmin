@@ -13,9 +13,7 @@ use RobiNN\Pca\Helpers;
 use RobiNN\Pca\Http;
 
 /**
- * OPcache, APCu, and the Realpath cache of other servers, read from their pca-remote.php.
- * Server 0 is the PHP running this dashboard. The remote servers follow in the order of the "remoteservers" option.
- * Remote servers are only monitored, every action that would change them is hidden and refused.
+ * OPcache, APCu and Realpath cache of remote servers (read-only), server 0 is this PHP.
  */
 trait RemoteServersTrait {
     private ?RemoteClient $remote = null;
@@ -67,15 +65,15 @@ trait RemoteServersTrait {
     }
 
     /**
-     * The only place a remote server is requested, the dashboards call it where they show the error.
-     * Everything else reads the response with $this->remote->fetched(), so it cannot fail halfway through a page.
+     * The only place a remote server is requested, the rest reads it with $this->remote->fetched().
      *
-     * @param array<int, string> $flags
+     * @param array<int, string>    $flags
+     * @param array<string, string> $params
      *
      * @throws DashboardException
      */
-    private function loadRemote(string $section, array $flags = []): void {
-        $this->remote?->fetch($section, $flags);
+    private function loadRemote(string $section, array $flags = [], array $params = []): void {
+        $this->remote?->fetch($section, $flags, $params);
     }
 
     private function isRemote(): bool {
@@ -85,13 +83,23 @@ trait RemoteServersTrait {
     private function serversGlobals(): void {
         $this->template->addGlobal('servers', Helpers::serverSelector($this->servers, $this->current_server));
 
+        if (count($this->servers) > 1) {
+            $server = $this->servers[$this->current_server];
+            $this->template->addGlobal('title_server', (string) ($server['name'] ?? $server['host'] ?? ''));
+        }
+
         if ($this->isRemote()) {
             $this->template->addGlobal('readonly', true); // Hides the same actions the read-only mode does.
         }
     }
 
-    private function remoteActionError(): string {
-        return Helpers::alert('A remote server can only be monitored.', 'error');
+    /**
+     * Runs an action that needs this server (the values, deleting), a remote one can only be monitored.
+     *
+     * @param callable(): string $action
+     */
+    private function localOnly(callable $action): string {
+        return $this->isRemote() ? Helpers::alert('A remote server can only be monitored.', 'error') : $action();
     }
 
     private function errorAlert(DashboardException $e): string {

@@ -9,7 +9,6 @@ declare(strict_types=1);
 namespace RobiNN\Pca\Dashboards\OPCache;
 
 use RobiNN\Pca\Helpers;
-use RobiNN\Pca\Http;
 
 trait OPCacheTrait {
     use OPCachePanels;
@@ -35,14 +34,8 @@ trait OPCacheTrait {
         'moreinfo' => 'More info',
     ];
 
-    private function currentTab(): string {
-        $tab = Http::get('tab', '');
-
-        return array_key_exists($tab, $this->tabs) ? $tab : (string) array_key_first($this->tabs);
-    }
-
     /**
-     * The list of scripts is the largest part of the response, so it is only requested for the tabs that show it.
+     * Request the scripts only for the tabs that show them.
      *
      * @return array<int, string>
      */
@@ -118,9 +111,7 @@ trait OPCacheTrait {
     }
 
     private function mainDashboard(): string {
-        $tab = $this->currentTab();
-
-        $tab_data = match ($tab) {
+        return $this->renderTab(match ($this->currentTab()) {
             'scripts' => $this->scriptsTab(),
             'health' => ['data' => $this->healthTab(), 'tpl' => 'partials/health'],
             'treemap' => $this->treemapTab(),
@@ -128,15 +119,6 @@ trait OPCacheTrait {
             'warmup' => $this->warmupTab(),
             'moreinfo' => ['data' => $this->moreinfoTab(), 'tpl' => 'partials/info_table'],
             default => [],
-        };
-
-        $tpl = $tab_data['tpl'] ?? 'dashboards/opcache/'.$tab;
-        $data = $tab_data['data'] ?? $tab_data;
-
-        if (isset($data['tab_error'])) {
-            return htmlspecialchars((string) $data['tab_error']);
-        }
-
-        return $this->template->render($tpl, $data);
+        });
     }
 }

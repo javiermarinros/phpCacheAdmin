@@ -28,18 +28,30 @@
             }) }}
         </div>
 
+        {% if show_depth|default(false) %}
+            <div class="w-full sm:w-32">
+                {{ include('components/input.twig', {
+                    id: 'depth',
+                    label: 'Namespace depth',
+                    value: depth,
+                    type: 'number',
+                    wrapper_class: 'flex flex-col',
+                }) }}
+            </div>
+        {% endif %}
+
         {{ include('components/button.twig', {
-            id: 'run',
-            text: button,
+            id: submit,
+            text: submit_text,
             color: 'green',
             submit: true,
             attributes: {value: '1'},
         }) }}
 
         <p class="w-full text-xs text-gray-600 dark:text-gray-300">
-            {{ note }}
+            {{ description }}
             The database currently holds {{ total_keys|number }} keys.
-            Above the sample size this is a sample, not the whole keyspace.
+            On a large database this is a sample, not the whole keyspace, so shares are relative to what was scanned.
         </p>
     </form>
 </div>

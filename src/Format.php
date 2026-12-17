@@ -30,8 +30,7 @@ class Format {
             return sprintf('%sKB', self::number($bytes / 1024, $decimals));
         }
 
-        // A byte count has no fraction: 0B, not 0,00B.
-        return sprintf('%sB', self::number($bytes, 0));
+        return sprintf('%sB', self::number($bytes));
     }
 
     /**
@@ -54,7 +53,10 @@ class Format {
         };
     }
 
-    public static function seconds(int $time, bool $show_seconds = true): string {
+    /**
+     * @param int|null $units Only this many of the largest units, e.g. 2 gives "4 days 17 hours" instead of "4 days 17 hours 5 minutes 9 seconds".
+     */
+    public static function seconds(int $time, bool $show_seconds = true, ?int $units = null): string {
         if ($time === -1) {
             return (string) $time;
         }
@@ -94,25 +96,10 @@ class Format {
         }
 
         if ($time_parts !== []) {
-            return implode(' ', $time_parts);
+            return implode(' ', $units !== null ? array_slice($time_parts, 0, max(1, $units)) : $time_parts);
         }
 
         return $show_seconds ? '0 seconds' : 'less than a minute';
-    }
-
-    /**
-     * Remaining TTL rounded to its largest unit (e.g. "3 hours"), a non-numeric value (e.g. "Doesn't expire") is kept.
-     */
-    public static function countdown(int|string $ttl): string {
-        if (!is_numeric($ttl)) {
-            return $ttl;
-        }
-
-        if ((int) $ttl <= 0) {
-            return 'Expired';
-        }
-
-        return implode(' ', array_slice(explode(' ', self::seconds((int) $ttl)), 0, 2));
     }
 
     public static function time(int $time): string {

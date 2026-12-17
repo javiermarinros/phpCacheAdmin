@@ -10,9 +10,18 @@ namespace Tests;
 
 use JsonException;
 use Random\RandomException;
+use ReflectionException;
+use ReflectionMethod;
 use RobiNN\Pca\Helpers;
 
 abstract class TestCase extends \PHPUnit\Framework\TestCase {
+    /**
+     * @throws ReflectionException
+     */
+    public function callPrivate(object $object, string $method, mixed ...$args): mixed {
+        return (new ReflectionMethod($object, $method))->invoke($object, ...$args);
+    }
+
     public static function skipWithoutServer(string $address, string $name): void {
         $socket = @stream_socket_client('tcp://'.$address, $errno, $errstr, 1);
 
@@ -30,7 +39,7 @@ abstract class TestCase extends \PHPUnit\Framework\TestCase {
         $keys_b64 = is_array($keys) ? array_map(base64_encode(...), $keys) : base64_encode($keys);
 
         try {
-            $_POST['delete'] = json_encode($keys_b64, JSON_THROW_ON_ERROR);
+            Request::setPost('delete', json_encode($keys_b64, JSON_THROW_ON_ERROR));
         } catch (JsonException) {
             //
         }
@@ -47,7 +56,7 @@ abstract class TestCase extends \PHPUnit\Framework\TestCase {
         }
 
         $_SESSION['csrf_token'] = 'pu-test-csrf';
-        $_POST['csrf_token'] = $valid ? 'pu-test-csrf' : 'invalid-token';
+        Request::setPost('csrf_token', $valid ? 'pu-test-csrf' : 'invalid-token');
     }
 
     /**

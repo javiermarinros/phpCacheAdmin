@@ -15,7 +15,7 @@ trait APCuAnalysis {
     use AnalysisTrait;
 
     /**
-     * Time left before an entry expires, in seconds. The last bucket catches everything above.
+     * Time left before an entry expires, in seconds.
      *
      * @var array<string, int>
      */
@@ -44,19 +44,16 @@ trait APCuAnalysis {
      * @return array<string, mixed>
      */
     private function analysisTab(): array {
-        $entries = [];
-
-        foreach ($this->entries() as $item) {
-            $entries[] = $item;
-        }
-
         $data = ['memory_map' => $this->memoryMap($this->smaInfo())];
 
-        if ($entries === []) {
+        // Read in chunks, a copy of a big cache takes too much memory.
+        $analysis = $this->analyzeKeys($this->entries());
+
+        if ($analysis === []) {
             return $data + ['analysis' => null, 'tab_message' => 'There are no keys to analyze.'];
         }
 
-        return $data + ['analysis' => $this->analyzeKeys($entries)];
+        return $data + ['analysis' => $analysis];
     }
 
     /**
@@ -163,11 +160,11 @@ trait APCuAnalysis {
     }
 
     /**
-     * @param array<int, array<string, mixed>> $entries
+     * @param iterable<int|string, array<string, mixed>> $entries
      *
      * @return array<string, mixed>
      */
-    public function analyzeKeys(array $entries): array {
+    public function analyzeKeys(iterable $entries): array {
         $separator = $this->separator();
         $time = time();
 
@@ -212,8 +209,15 @@ trait APCuAnalysis {
                 $idle[$this->bucket(max(0, $time - $last_access), $this->idle_buckets)]++;
             }
 
-            $this->collectTop($by_memory, ['key' => $key, 'size' => $size], 'size');
-            $this->collectTop($by_hits, ['key' => $key, 'hits' => (int) ($item['num_hits'] ?? 0), 'size' => $size], 'hits');
+            if ($this->canMakeTop('size', $size)) {
+                $this->collectTop($by_memory, ['key' => $key, 'size' => $size], 'size');
+            }
+
+            $hits = (int) ($item['num_hits'] ?? 0);
+
+            if ($this->canMakeTop('hits', $hits)) {
+                $this->collectTop($by_hits, ['key' => $key, 'hits' => $hits, 'size' => $size], 'hits');
+            }
         }
 
         if ($analyzed === 0) {

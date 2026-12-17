@@ -14,6 +14,9 @@ use JsonException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RobiNN\Pca\Config;
+use RobiNN\Pca\Dashboards\Memcached\MemcachedDashboard;
+use RobiNN\Pca\Dashboards\Redis\RedisDashboard;
+use RobiNN\Pca\Template;
 
 final class ConfigTest extends TestCase {
     /**
@@ -38,6 +41,7 @@ final class ConfigTest extends TestCase {
         }
 
         Config::reset();
+        Request::unsetGet('tab');
     }
 
     private function setEnv(string $name, string $value): void {
@@ -53,6 +57,38 @@ final class ConfigTest extends TestCase {
         file_put_contents($this->config_file, '<?php return '.$php_array.';');
         Config::reset();
         Config::setConfigPath($this->config_file);
+    }
+
+    public function testDefaultTabIsTheFirstOneWhenNotSet(): void {
+        $this->setConfig('[]');
+
+        $this->assertSame('keys', (new RedisDashboard(new Template()))->currentTab());
+    }
+
+    public function testDefaultTabFromConfig(): void {
+        $this->setConfig("['defaulttabs' => ['redis' => 'analysis']]");
+
+        $this->assertSame('analysis', (new RedisDashboard(new Template()))->currentTab());
+    }
+
+    public function testTabInUrlWinsOverDefaultTab(): void {
+        $this->setConfig("['defaulttabs' => ['redis' => 'analysis']]");
+        Request::setGet('tab', 'keys');
+
+        $this->assertSame('keys', (new RedisDashboard(new Template()))->currentTab());
+    }
+
+    public function testUnavailableDefaultTabFallsBackToTheFirstOne(): void {
+        $this->setConfig("['console' => false, 'defaulttabs' => ['redis' => 'console']]"); // The console tab is removed.
+
+        $this->assertSame('keys', (new RedisDashboard(new Template()))->currentTab());
+    }
+
+    public function testDefaultTabFromEnv(): void {
+        $this->setEnv('PCA_DEFAULTTABS_MEMCACHED', 'commands_stats');
+        $this->setConfig('[]');
+
+        $this->assertSame('commands_stats', (new MemcachedDashboard(new Template()))->currentTab());
     }
 
     public function testGetter(): void {
@@ -151,7 +187,7 @@ final class ConfigTest extends TestCase {
     }
 
     public function testGroupNameWithoutUnderscoreStaysTopLevel(): void {
-        // "redisoptions" starts with the "redis" group name but has nothing to nest, it must not end up in the server list.
+        // "redisoptions" starts with "redis" but must not end up in the server list.
         $this->setEnv('PCA_REDISOPTIONS', '{"client":"predis"}');
 
         $this->assertSame('predis', Config::get('redisoptions.client'));

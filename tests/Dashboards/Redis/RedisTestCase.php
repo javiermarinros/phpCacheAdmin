@@ -13,6 +13,8 @@ use Iterator;
 use JsonException;
 use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
+use ReflectionException;
+use ReflectionProperty;
 use RobiNN\Pca\Config;
 use RobiNN\Pca\Dashboards\DashboardException;
 use RobiNN\Pca\Dashboards\Redis\Compatibility\Cluster\PredisCluster;
@@ -24,6 +26,8 @@ use RobiNN\Pca\Dashboards\Redis\RedisMetrics;
 use RobiNN\Pca\Helpers;
 use RobiNN\Pca\Http;
 use RobiNN\Pca\Template;
+use RobiNN\Pca\Value;
+use Tests\Request;
 use Tests\TestCase;
 use Throwable;
 
@@ -88,9 +92,9 @@ abstract class RedisTestCase extends TestCase {
      * @throws Exception
      */
     protected function tearDown(): void {
-        $_GET = [];
-        $_POST = [];
-        $_FILES = [];
+        Request::get([]);
+        Request::post([]);
+        Request::files([]);
         putenv('PCA_CONSOLE');
         putenv('PCA_REDISOPTIONS_BLOCKEDCOMMANDS');
         Config::reset();
@@ -136,8 +140,8 @@ abstract class RedisTestCase extends TestCase {
      * @throws Exception
      */
     public function testAjaxPanels(): void {
-        $_GET['db'] = 10;
-        $_GET['panels'] = '';
+        Request::setGet('db', 10);
+        Request::setGet('panels', '');
 
         $panels = $this->dashboard->ajax();
 
@@ -152,9 +156,9 @@ abstract class RedisTestCase extends TestCase {
         $key = 'pu-test-ajax-view';
         $this->redis->set($key, 'view-data');
 
-        $_GET['db'] = 10;
-        $_GET['view'] = 'key';
-        $_GET['key'] = $key;
+        Request::setGet('db', 10);
+        Request::setGet('view', 'key');
+        Request::setGet('key', $key);
 
         $rendered = $this->dashboard->ajax();
 
@@ -169,9 +173,9 @@ abstract class RedisTestCase extends TestCase {
         $key = 'pu-test-ajax';
         $this->redis->set($key, 'data');
 
-        $_GET['db'] = 10;
-        $_GET['delete'] = '';
-        $_POST['delete'] = json_encode(base64_encode($key), JSON_THROW_ON_ERROR);
+        Request::setGet('db', 10);
+        Request::setGet('delete', '');
+        Request::setPost('delete', json_encode(base64_encode($key), JSON_THROW_ON_ERROR));
         $this->setCsrfToken(false);
 
         $this->assertSame(Helpers::alert('Invalid CSRF token.', 'error'), $this->dashboard->ajax());
@@ -185,9 +189,9 @@ abstract class RedisTestCase extends TestCase {
         $key = 'pu-test-ajax';
         $this->redis->set($key, 'data');
 
-        $_GET['db'] = 10;
-        $_GET['delete'] = '';
-        $_POST['delete'] = json_encode(base64_encode($key), JSON_THROW_ON_ERROR);
+        Request::setGet('db', 10);
+        Request::setGet('delete', '');
+        Request::setPost('delete', json_encode(base64_encode($key), JSON_THROW_ON_ERROR));
         $this->setCsrfToken();
 
         $this->assertSame(
@@ -250,11 +254,13 @@ abstract class RedisTestCase extends TestCase {
      *
      * @throws Exception
      */
-    private function saveData(array $post): void {
-        $_POST = array_merge(['encoder' => 'none', 'expire' => -1, 'old_value' => ''], $post);
+    private function saveData(array $post): bool {
+        // As the edit and add-subkey forms post it, a new key is saved with an empty old_key.
+        Request::post(array_merge(['encoder' => 'none', 'expire' => -1, 'old_value' => '', 'old_key' => $post['key'] ?? ''], $post));
 
         Http::stopRedirect();
-        $this->dashboard->saveKey();
+
+        return $this->dashboard->saveKey();
     }
 
     /**
@@ -377,6 +383,303 @@ abstract class RedisTestCase extends TestCase {
     /**
      * @throws Exception
      */
+    public function testNewKeyDoesNotOverwriteAnExistingKey(): void {
+        $this->redis->set('pu-new-exists', 'original');
+
+        $this->assertFalse($this->saveData(['rtype' => 'string', 'key' => 'pu-new-exists', 'old_key' => '', 'value' => 'new']));
+        $this->assertSame('original', $this->redis->get('pu-new-exists'));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testRenameDoesNotOverwriteAnExistingKey(): void {
+        $this->redis->set('{pu-rename}:a', 'a');
+        $this->redis->set('{pu-rename}:b', 'b');
+
+        $this->assertFalse($this->saveData(['rtype' => 'string', 'key' => '{pu-rename}:b', 'old_key' => '{pu-rename}:a', 'value' => 'a']));
+        $this->assertSame('a', $this->redis->get('{pu-rename}:a'));
+        $this->assertSame('b', $this->redis->get('{pu-rename}:b'));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testRenameToAFreeName(): void {
+        $this->redis->set('{pu-rename}:old', 'value');
+
+        $this->assertTrue($this->saveData(['rtype' => 'string', 'key' => '{pu-rename}:new', 'old_key' => '{pu-rename}:old', 'value' => 'value']));
+        $this->assertSame('value', $this->redis->get('{pu-rename}:new'));
+        $this->assertSame(0, $this->redis->exists('{pu-rename}:old'));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testAddSeveralHashFieldsAtOnce(): void {
+        $this->assertTrue($this->saveData(['rtype' => 'hash', 'key' => 'pu-more-hash', 'hash_key' => 'a', 'value' => '1', 'more' => [
+            ['hash_key' => 'b', 'value' => '2'],
+            ['hash_key' => 'c', 'value' => '3'],
+        ]]));
+
+        $fields = $this->redis->hGetAll('pu-more-hash');
+        ksort($fields);
+
+        $this->assertSame(['a' => '1', 'b' => '2', 'c' => '3'], $fields);
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testAddSeveralListItemsKeepsTheirOrder(): void {
+        $this->saveData(['rtype' => 'list', 'key' => 'pu-more-list', 'index' => '', 'value' => 'a', 'more' => [['value' => 'b'], ['value' => 'c']]]);
+        $this->saveData(['rtype' => 'list', 'key' => 'pu-more-list', 'index' => '-1', 'value' => 'x', 'more' => [['value' => 'y'], ['value' => 'z']]]);
+
+        $this->assertSame(['x', 'y', 'z', 'a', 'b', 'c'], $this->redis->lRange('pu-more-list', 0, -1));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testAddSeveralZsetMembersWithTheirScores(): void {
+        $this->saveData(['rtype' => 'zset', 'key' => 'pu-more-zset', 'score' => '1', 'value' => 'one', 'more' => [['score' => '2', 'value' => 'two']]]);
+
+        $this->assertEquals(2.0, $this->redis->zScore('pu-more-zset', 'two'));
+        $this->assertSame(2, $this->redis->zCard('pu-more-zset'));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testMoreItemsAreIgnoredForAString(): void {
+        $this->saveData(['rtype' => 'string', 'key' => 'pu-more-string', 'value' => 'first', 'more' => [['value' => 'second']]]);
+
+        $this->assertSame('first', $this->redis->get('pu-more-string'));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testCopyKeyWithItsTtl(): void {
+        $this->skipBelowRedis('6.2', 'COPY');
+
+        $this->redis->rPush('{pu-copy}:src', 'a', 'b');
+        $this->redis->expire('{pu-copy}:src', 100);
+
+        $this->assertTrue($this->dashboard->copyKey('{pu-copy}:src', '{pu-copy}:dst'));
+        $this->assertSame(['a', 'b'], $this->redis->lRange('{pu-copy}:dst', 0, -1));
+        $this->assertGreaterThan(0, $this->redis->ttl('{pu-copy}:dst'));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testCopyKeyDoesNotOverwriteAnExistingKey(): void {
+        $this->skipBelowRedis('6.2', 'COPY');
+
+        $this->redis->set('{pu-copy}:from', 'new');
+        $this->redis->set('{pu-copy}:taken', 'old');
+
+        $this->assertFalse($this->dashboard->copyKey('{pu-copy}:from', '{pu-copy}:taken'));
+        $this->assertSame('old', $this->redis->get('{pu-copy}:taken'));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testEditIsRefusedWhenTheValueChanged(): void {
+        $this->redis->set('pu-edit-changed', 'opened');
+        $checksum = Value::checksum('opened');
+        $this->redis->set('pu-edit-changed', 'changed by someone else');
+
+        $this->assertFalse($this->saveData(['rtype' => 'string', 'key' => 'pu-edit-changed', 'value' => 'mine', 'checksum' => $checksum]));
+        $this->assertSame('changed by someone else', $this->redis->get('pu-edit-changed'));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testEditOfAListElementIsRefusedWhenTheListShifted(): void {
+        $this->redis->rPush('pu-edit-list', 'a', 'b', 'c');
+        Request::setGet('index', 1); // The form was opened for 'b'.
+        $checksum = Value::checksum('b');
+        $this->redis->lPush('pu-edit-list', 'z');
+
+        $this->assertFalse($this->saveData(['rtype' => 'list', 'key' => 'pu-edit-list', 'index' => '1', 'value' => 'B', 'checksum' => $checksum]));
+        $this->assertSame(['z', 'a', 'b', 'c'], $this->redis->lRange('pu-edit-list', 0, -1));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testEditOfAnUnchangedValueSaves(): void {
+        $this->redis->set('pu-edit-same', 'opened');
+
+        $this->assertTrue($this->saveData(['rtype' => 'string', 'key' => 'pu-edit-same', 'value' => 'mine', 'checksum' => Value::checksum('opened')]));
+        $this->assertSame('mine', $this->redis->get('pu-edit-same'));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testCollectionPageOfAList(): void {
+        $this->redis->rPush('pu-page-list', ...array_map(static fn (int $i): string => 'v'.$i, range(0, 9)));
+
+        $page = $this->dashboard->collectionPage('list', 'pu-page-list', 4, 3);
+
+        $this->assertSame([[4, 'v4', '4'], [5, 'v5', '5'], [6, 'v6', '6']], $page['items']);
+        $this->assertSame(10, $page['total']);
+        $this->assertSame(10, $page['matched']);
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testCollectionPageOfASortedSetHasTheScores(): void {
+        $this->redis->zAdd('pu-page-zset', 1, 'a', 2, 'b', 3, 'c');
+
+        $page = $this->dashboard->collectionPage('zset', 'pu-page-zset', 1, 5);
+
+        $this->assertSame(['b', 'c'], array_column($page['items'], 0));
+        $this->assertSame([2.0, 3.0], array_map(floatval(...), array_column($page['items'], 2)));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testCollectionPagesOfAHashCoverEveryField(): void {
+        foreach (range(1, 25) as $i) {
+            $this->redis->hSet('pu-page-hash', 'f'.$i, 'v'.$i);
+        }
+
+        $fields = [];
+
+        foreach ([0, 10, 20] as $offset) {
+            $page = $this->dashboard->collectionPage('hash', 'pu-page-hash', $offset, 10);
+            $fields = [...$fields, ...array_column($page['items'], 0)];
+            $this->assertSame(25, $page['matched']);
+        }
+
+        $this->assertEqualsCanonicalizing(array_map(static fn (int $i): string => 'f'.$i, range(1, 25)), $fields);
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testCollectionPageOfASetIsByMember(): void {
+        $this->redis->sAdd('pu-page-set', 'x', 'y');
+
+        $page = $this->dashboard->collectionPage('set', 'pu-page-set', 0, 10);
+
+        $this->assertEqualsCanonicalizing(['x', 'y'], array_column($page['items'], 0));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testCollectionPageOfAStreamPastTheFirstBatch(): void {
+        $this->skipBelowRedis('5.0', 'Streams');
+
+        // More than one XRANGE batch.
+        foreach (range(1, 1005) as $i) {
+            $this->redis->streamAdd('pu-page-stream', $i.'-0', ['n' => (string) $i]);
+        }
+
+        $page = $this->dashboard->collectionPage('stream', 'pu-page-stream', 1000, 10);
+
+        $this->assertSame(['1001-0', '1002-0', '1003-0', '1004-0', '1005-0'], array_column($page['items'], 0));
+        $this->assertSame(1005, $page['total']);
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testCollectionSearchCountsTheMatches(): void {
+        foreach (range(1, 30) as $i) {
+            $this->redis->hSet('pu-page-search', 'f'.$i, $i % 3 === 0 ? 'Needle '.$i : 'hay');
+        }
+
+        $page = $this->dashboard->collectionPage('hash', 'pu-page-search', 0, 4, 'needle');
+
+        $this->assertSame(10, $page['matched']);
+        $this->assertCount(4, $page['items']);
+        $this->assertTrue($page['complete']);
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testCollectionSearchStopsAtTheLimit(): void {
+        (new ReflectionProperty($this->dashboard, 'collection_search_limit'))->setValue($this->dashboard, 5);
+        $this->redis->rPush('pu-page-limit', ...array_fill(0, 8, 'same'));
+
+        $page = $this->dashboard->collectionPage('list', 'pu-page-limit', 0, 10, 'same');
+
+        $this->assertFalse($page['complete']);
+        $this->assertSame(5, $page['searched']);
+        $this->assertCount(5, $page['items']);
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testCollectionSearchMatchesTheLabel(): void {
+        $this->redis->zAdd('pu-page-label', 42, 'm');
+
+        $page = $this->dashboard->collectionPage('zset', 'pu-page-label', 0, 10, '42');
+
+        $this->assertSame(['m'], array_column($page['items'], 0));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testEditFormFindsASetMemberByName(): void {
+        $this->redis->sAdd('pu-edit-set', 'a', 'b');
+        Request::setGet('member', 'b');
+
+        $this->assertSame('b', $this->dashboard->getKeyValue('set', 'pu-edit-set')[0]);
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testEditFormFindsASortedSetMemberWithItsScore(): void {
+        $this->redis->zAdd('pu-edit-zset', 1, 'a', 7, 'b');
+        Request::setGet('range', 'b');
+
+        [$value, , $score] = $this->dashboard->getKeyValue('zset', 'pu-edit-zset');
+
+        $this->assertSame('b', $value);
+        $this->assertSame(7.0, $score);
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testEditFormOfARemovedMemberIsEmpty(): void {
+        $this->redis->sAdd('pu-edit-gone', 'a');
+        Request::setGet('member', 'gone');
+
+        $this->assertSame('', $this->dashboard->getKeyValue('set', 'pu-edit-gone')[0]);
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testViewOfABigStringShowsOnlyTheStart(): void {
+        $this->redis->set('pu-big-string', str_repeat('a', 1_048_576).'pu-end-of-value');
+        Request::setGet('key', 'pu-big-string');
+
+        $html = (string) $this->callPrivate($this->dashboard, 'viewKey');
+
+        $this->assertStringContainsString('Only the first 1', $html);
+        $this->assertStringNotContainsString('pu-end-of-value', $html);
+    }
+
+    /**
+     * @throws Exception
+     */
     public function testDeleteSubKeyFromHash(): void {
         $this->saveData(['rtype' => 'hash', 'key' => 'pu-del-hash', 'value' => 'v1', 'hash_key' => 'f1']);
         $this->saveData(['rtype' => 'hash', 'key' => 'pu-del-hash', 'value' => 'v2', 'hash_key' => 'f2']);
@@ -402,13 +705,48 @@ abstract class RedisTestCase extends TestCase {
     /**
      * @throws Exception
      */
+    public function testDeleteSubKeyFromListRemovesTheIndexNotTheValue(): void {
+        $this->redis->rPush('pu-del-dup', 'x', 'y', 'x', 'y');
+
+        // LREM would remove the first or the last 'x'.
+        $this->assertTrue($this->dashboard->deleteSubKey('list', 'pu-del-dup', 2, sha1('x')));
+
+        $this->assertSame(['x', 'y', 'y'], $this->dashboard->getAllKeyValues('list', 'pu-del-dup'));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testDeleteSubKeyFromListIsRefusedWhenTheListShifted(): void {
+        $this->redis->rPush('pu-del-shift', 'a', 'b', 'c');
+        $this->redis->lPush('pu-del-shift', 'z'); // 'b' was at index 1.
+
+        $this->assertFalse($this->dashboard->deleteSubKey('list', 'pu-del-shift', 1, sha1('b')));
+
+        $this->assertSame(['z', 'a', 'b', 'c'], $this->dashboard->getAllKeyValues('list', 'pu-del-shift'));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testDeleteSubKeyFromListPastTheEnd(): void {
+        $this->redis->rPush('pu-del-end', 'a');
+
+        $this->assertTrue($this->dashboard->deleteSubKey('list', 'pu-del-end', 5));
+
+        $this->assertSame(['a'], $this->dashboard->getAllKeyValues('list', 'pu-del-end'));
+    }
+
+    /**
+     * @throws Exception
+     */
     public function testDeleteSubKeyFromSet(): void {
         $this->saveData(['rtype' => 'set', 'key' => 'pu-del-set', 'value' => 'm1']);
         $this->saveData(['rtype' => 'set', 'key' => 'pu-del-set', 'value' => 'm2']);
 
-        $this->dashboard->deleteSubKey('set', 'pu-del-set', 0);
+        $this->dashboard->deleteSubKey('set', 'pu-del-set', 'm1');
 
-        $this->assertCount(1, $this->dashboard->getAllKeyValues('set', 'pu-del-set'));
+        $this->assertSame(['m2'], $this->dashboard->getAllKeyValues('set', 'pu-del-set'));
     }
 
     /**
@@ -418,7 +756,7 @@ abstract class RedisTestCase extends TestCase {
         $this->saveData(['rtype' => 'zset', 'key' => 'pu-del-zset', 'value' => 'm1', 'score' => 1]);
         $this->saveData(['rtype' => 'zset', 'key' => 'pu-del-zset', 'value' => 'm2', 'score' => 2]);
 
-        $this->dashboard->deleteSubKey('zset', 'pu-del-zset', 0);
+        $this->dashboard->deleteSubKey('zset', 'pu-del-zset', 'm1');
 
         $this->assertSame(['m2'], $this->dashboard->getAllKeyValues('zset', 'pu-del-zset'));
     }
@@ -446,9 +784,9 @@ abstract class RedisTestCase extends TestCase {
         $this->saveData(['rtype' => 'hash', 'key' => 'pu-test-subsearch-hash', 'hash_key' => 'banana', 'value' => 'yellowfruit']);
         $this->saveData(['rtype' => 'hash', 'key' => 'pu-test-subsearch-hash', 'hash_key' => 'carrot', 'value' => 'orangeveg']);
 
-        $_GET['db'] = 10;
-        $_GET['view'] = 'key';
-        $_GET['key'] = 'pu-test-subsearch-hash';
+        Request::setGet('db', 10);
+        Request::setGet('view', 'key');
+        Request::setGet('key', 'pu-test-subsearch-hash');
     }
 
     /**
@@ -466,7 +804,7 @@ abstract class RedisTestCase extends TestCase {
     public function testViewKeySubSearchMatchesSubKey(): void {
         $this->seedSubSearchHash();
 
-        $_GET['subsearch'] = 'banana';
+        Request::setGet('subsearch', 'banana');
         $rendered = $this->dashboard->ajax();
 
         $this->assertStringContainsString('yellowfruit', $rendered);
@@ -480,7 +818,7 @@ abstract class RedisTestCase extends TestCase {
     public function testViewKeySubSearchMatchesValue(): void {
         $this->seedSubSearchHash();
 
-        $_GET['subsearch'] = 'orangeveg';
+        Request::setGet('subsearch', 'orangeveg');
         $rendered = $this->dashboard->ajax();
 
         $this->assertStringContainsString('orangeveg', $rendered);
@@ -494,7 +832,7 @@ abstract class RedisTestCase extends TestCase {
     public function testViewKeySubSearchWithoutMatches(): void {
         $this->seedSubSearchHash();
 
-        $_GET['subsearch'] = 'zzzznomatch';
+        Request::setGet('subsearch', 'zzzznomatch');
 
         $this->assertStringContainsString('No items match your search.', $this->dashboard->ajax());
     }
@@ -603,9 +941,9 @@ abstract class RedisTestCase extends TestCase {
 
         $this->saveData(['rtype' => 'hash', 'key' => $key, 'hash_key' => 'field', 'value' => 'v', 'hash_expire' => 100]);
 
-        $_GET['db'] = 10;
-        $_GET['view'] = 'key';
-        $_GET['key'] = $key;
+        Request::setGet('db', 10);
+        Request::setGet('view', 'key');
+        Request::setGet('key', $key);
 
         $this->assertStringContainsString('1 minute 40 seconds', $this->dashboard->ajax());
     }
@@ -618,9 +956,9 @@ abstract class RedisTestCase extends TestCase {
 
         $this->saveData(['rtype' => 'hash', 'key' => $key, 'hash_key' => 'field', 'value' => 'twelve chars']);
 
-        $_GET['db'] = 10;
-        $_GET['view'] = 'key';
-        $_GET['key'] = $key;
+        Request::setGet('db', 10);
+        Request::setGet('view', 'key');
+        Request::setGet('key', $key);
 
         $html = $this->dashboard->ajax();
 
@@ -677,7 +1015,7 @@ abstract class RedisTestCase extends TestCase {
         $this->saveData(['rtype' => 'stream', 'key' => $key, 'value' => json_encode(['field1' => 'v1'], JSON_THROW_ON_ERROR)]);
         $this->saveData(['rtype' => 'stream', 'key' => $key, 'value' => json_encode(['field3' => 'v3'], JSON_THROW_ON_ERROR)]);
 
-        $_GET['stream_id'] = array_key_last($this->redis->xRange($key, '-', '+'));
+        Request::setGet('stream_id', array_key_last($this->redis->xRange($key, '-', '+')));
         $this->saveData(['rtype' => 'stream', 'key' => $key, 'value' => json_encode(['field3' => 'edited'], JSON_THROW_ON_ERROR)]);
 
         $all_values = array_values($this->dashboard->getAllKeyValues('stream', $key));
@@ -922,7 +1260,7 @@ abstract class RedisTestCase extends TestCase {
     public function testGetAllKeysTableView(): void {
         $this->redis->set('pu-test-table1', 'value1');
         $this->redis->set('pu-test-table2', 'value2');
-        $_GET['s'] = 'pu-test-table*';
+        Request::setGet('s', 'pu-test-table*');
 
         $result = $this->dashboard->getAllKeys();
 
@@ -958,7 +1296,7 @@ abstract class RedisTestCase extends TestCase {
         $this->redis->set('pu-test-tree1:sub1', 'value1');
         $this->redis->set('pu-test-tree1:sub2', 'value2');
         $this->redis->set('pu-test-tree2', 'value3');
-        $_GET['s'] = 'pu-test-tree*';
+        Request::setGet('s', 'pu-test-tree*');
 
         $result = $this->dashboard->getAllKeys();
 
@@ -1187,6 +1525,90 @@ abstract class RedisTestCase extends TestCase {
     }
 
     /**
+     * @param array<int, array<string, mixed>> $recommendations
+     *
+     * @return array<int, string>
+     */
+    private function recommendationNames(array $recommendations): array {
+        return array_column($recommendations, 'name');
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testAnalysisRecommendsKeysExpiringAtOnce(): void {
+        foreach (range(1, 60) as $i) {
+            $this->redis->setex('pu-rec:wave:'.$i, 3600, 'v');
+        }
+
+        $wave = $this->findRow($this->recommendationsFor(), 'Keys expiring at once');
+
+        $this->assertSame('warning', $wave['status']);
+        $this->assertStringStartsWith('60 of the sampled keys (100', (string) $wave['detail']);
+        $this->assertCount(5, $wave['keys']);
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testAnalysisDoesNotFlagASteadyExpiryRate(): void {
+        // One key per minute is what keys written all the time with the same TTL look like.
+        foreach (range(0, 59) as $i) {
+            $this->redis->setex('pu-rec:steady:'.$i, $i * 60 + 30, 'v');
+        }
+
+        $this->assertNotContains('Keys expiring at once', $this->recommendationNames($this->recommendationsFor()));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testAnalysisDoesNotFlagAFewKeysExpiringAtOnce(): void {
+        foreach (range(1, 40) as $i) {
+            $this->redis->setex('pu-rec:few:'.$i, 3600, 'v');
+        }
+
+        $this->assertNotContains('Keys expiring at once', $this->recommendationNames($this->recommendationsFor()));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testAnalysisRecommendsShorterKeyNames(): void {
+        foreach (range(1, 10) as $i) {
+            $this->redis->set('pu-rec:long:'.$i.':'.str_repeat('x', 250), 'v');
+        }
+
+        $names = $this->findRow($this->recommendationsFor(), 'Long key names');
+
+        $this->assertSame('info', $names['status']);
+        $this->assertStringStartsWith('10 of the sampled keys', (string) $names['detail']);
+        $this->assertCount(5, $names['keys']);
+        $this->assertStringEndsWith('bytes', (string) $names['keys'][0]['note']);
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testAnalysisRecommendsShorterKeyNamesByTheAverage(): void {
+        // None is 200 bytes long, but all of them are long.
+        $this->redis->set('pu-rec:avg:a:'.str_repeat('x', 150), 'v');
+        $this->redis->set('pu-rec:avg:b:'.str_repeat('x', 150), 'v');
+
+        $this->assertContains('Long key names', $this->recommendationNames($this->recommendationsFor()));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testAnalysisDoesNotFlagShortKeyNames(): void {
+        $this->redis->set('pu-rec:short:1', 'v');
+        $this->redis->set('pu-rec:short:2', 'v');
+
+        $this->assertNotContains('Long key names', $this->recommendationNames($this->recommendationsFor()));
+    }
+
+    /**
      * @throws Exception
      */
     public function testAnalysisWithoutMemoryUsage(): void {
@@ -1342,10 +1764,10 @@ abstract class RedisTestCase extends TestCase {
         $this->redis->set('pu-keysizes', str_repeat('x', 3000));
 
         if (!self::$is_cluster) {
-            $_GET['db'] = 10; // the histogram is per database, so it has to be the one the key went into
+            Request::setGet('db', 10); // the histogram is per database, so it has to be the one the key went into
         }
 
-        $_GET['tab'] = 'analysis';
+        Request::setGet('tab', 'analysis');
         $rendered = $this->dashboard->dashboard();
 
         $this->assertStringContainsString('String sizes', $rendered);
@@ -1439,7 +1861,7 @@ abstract class RedisTestCase extends TestCase {
         $this->backgroundNoise('$r->set("pu-profiler-key", "a value with spaces"); $r->get("pu-profiler-key");');
 
         // The noise lands ~0.4s in, the rest of the window only adds wall time to the suite.
-        $commands = $this->dashboard->captureCommands(2, 100);
+        $commands = $this->dashboard->captureCommands(1, 100);
 
         $this->assertNotEmpty($commands);
 
@@ -1592,7 +2014,7 @@ abstract class RedisTestCase extends TestCase {
      * @throws Exception
      */
     public function testLatencyTab(): void {
-        $_GET['tab'] = 'latency';
+        Request::setGet('tab', 'latency');
 
         $rendered = $this->dashboard->dashboard();
 
@@ -1608,9 +2030,9 @@ abstract class RedisTestCase extends TestCase {
         $config_key = 'latency-monitor-threshold';
         $original_config_value = $this->redis->execConfig('GET', $config_key)[$config_key];
 
-        $_GET['tab'] = 'latency';
-        $_POST['save_latency'] = '';
-        $_POST['latency_threshold'] = 250;
+        Request::setGet('tab', 'latency');
+        Request::setPost('save_latency', '');
+        Request::setPost('latency_threshold', 250);
         $this->setCsrfToken();
         Http::stopRedirect();
 
@@ -1625,8 +2047,8 @@ abstract class RedisTestCase extends TestCase {
      * @throws Exception
      */
     public function testLatencyTabResetWithInvalidCsrf(): void {
-        $_GET['tab'] = 'latency';
-        $_POST['reset_latency'] = '';
+        Request::setGet('tab', 'latency');
+        Request::setPost('reset_latency', '');
         $this->setCsrfToken(false);
 
         $this->expectOutputRegex('/Invalid CSRF token/');
@@ -1764,9 +2186,9 @@ abstract class RedisTestCase extends TestCase {
      * @throws Exception
      */
     public function testClientsTab(): void {
-        $_GET['tab'] = 'clients';
+        Request::setGet('tab', 'clients');
 
-        $this->assertStringContainsString('Connected clients', $this->dashboard->dashboard());
+        $this->assertStringContainsString('data-filter-row data-tags=', $this->dashboard->dashboard());
     }
 
     /**
@@ -1775,7 +2197,7 @@ abstract class RedisTestCase extends TestCase {
     public function testClientsTabMarksTheOwnConnection(): void {
         $this->skipBelowRedis('5.0', 'CLIENT ID');
 
-        $_GET['tab'] = 'clients';
+        Request::setGet('tab', 'clients');
 
         $this->assertStringContainsString('This dashboard', $this->dashboard->dashboard());
     }
@@ -1784,8 +2206,8 @@ abstract class RedisTestCase extends TestCase {
      * @throws Exception
      */
     public function testClientsTabKillWithInvalidCsrf(): void {
-        $_GET['tab'] = 'clients';
-        $_POST['kill_client'] = '1';
+        Request::setGet('tab', 'clients');
+        Request::setPost('kill_client', '1');
         $this->setCsrfToken(false);
 
         $this->expectOutputRegex('/Invalid CSRF token/');
@@ -1796,8 +2218,8 @@ abstract class RedisTestCase extends TestCase {
      * @throws Exception
      */
     public function testClientsTabKillUnknownClient(): void {
-        $_GET['tab'] = 'clients';
-        $_POST['kill_client'] = '999999999';
+        Request::setGet('tab', 'clients');
+        Request::setPost('kill_client', '999999999');
         $this->setCsrfToken();
 
         $this->expectOutputRegex('/no longer connected/');
@@ -1952,8 +2374,8 @@ abstract class RedisTestCase extends TestCase {
      * @throws Exception
      */
     public function testPubSubAjaxStats(): void {
-        $_GET['db'] = 10;
-        $_GET['pubsub'] = '';
+        Request::setGet('db', 10);
+        Request::setGet('pubsub', '');
         $this->setCsrfToken();
 
         $stats = $this->ajaxJson();
@@ -1966,9 +2388,9 @@ abstract class RedisTestCase extends TestCase {
      * @throws Exception
      */
     public function testPubSubAjaxSubscribeWithInvalidCsrf(): void {
-        $_GET['db'] = 10;
-        $_GET['pubsub'] = '';
-        $_GET['subscribe'] = '';
+        Request::setGet('db', 10);
+        Request::setGet('pubsub', '');
+        Request::setGet('subscribe', '');
         $this->setCsrfToken(false);
 
         $this->assertSame('Invalid CSRF token.', $this->ajaxJson()['error']);
@@ -1978,8 +2400,8 @@ abstract class RedisTestCase extends TestCase {
      * @throws Exception
      */
     public function testProfilerAjaxWithInvalidCsrf(): void {
-        $_GET['db'] = 10;
-        $_GET['profiler'] = '';
+        Request::setGet('db', 10);
+        Request::setGet('profiler', '');
         $this->setCsrfToken(false);
 
         $this->assertSame('Invalid CSRF token.', $this->ajaxJson()['error']);
@@ -1989,11 +2411,11 @@ abstract class RedisTestCase extends TestCase {
      * @throws Exception
      */
     public function testPubSubAjaxPublishWithInvalidCsrf(): void {
-        $_GET['db'] = 10;
-        $_GET['pubsub'] = '';
-        $_POST['publish'] = '1';
-        $_POST['channel'] = 'pu-pubsub-ajax';
-        $_POST['message'] = 'hi';
+        Request::setGet('db', 10);
+        Request::setGet('pubsub', '');
+        Request::setPost('publish', '1');
+        Request::setPost('channel', 'pu-pubsub-ajax');
+        Request::setPost('message', 'hi');
         $this->setCsrfToken(false);
 
         $this->assertSame('Invalid CSRF token.', $this->ajaxJson()['error']);
@@ -2003,11 +2425,11 @@ abstract class RedisTestCase extends TestCase {
      * @throws Exception
      */
     public function testPubSubAjaxPublish(): void {
-        $_GET['db'] = 10;
-        $_GET['pubsub'] = '';
-        $_POST['publish'] = '1';
-        $_POST['channel'] = 'pu-pubsub-ajax';
-        $_POST['message'] = 'hi';
+        Request::setGet('db', 10);
+        Request::setGet('pubsub', '');
+        Request::setPost('publish', '1');
+        Request::setPost('channel', 'pu-pubsub-ajax');
+        Request::setPost('message', 'hi');
         $this->setCsrfToken();
 
         $this->assertIsInt($this->ajaxJson()['receivers'] ?? null);
@@ -2017,11 +2439,11 @@ abstract class RedisTestCase extends TestCase {
      * @throws Exception
      */
     public function testPubSubAjaxPublishRequiresChannel(): void {
-        $_GET['db'] = 10;
-        $_GET['pubsub'] = '';
-        $_POST['publish'] = '1';
-        $_POST['channel'] = '';
-        $_POST['message'] = 'hi';
+        Request::setGet('db', 10);
+        Request::setGet('pubsub', '');
+        Request::setPost('publish', '1');
+        Request::setPost('channel', '');
+        Request::setPost('message', 'hi');
         $this->setCsrfToken();
 
         $this->assertSame('Channel name is required.', $this->ajaxJson()['error']);
@@ -2062,9 +2484,9 @@ abstract class RedisTestCase extends TestCase {
      * @throws Exception
      */
     private function consoleAjax(string $command): array {
-        $_GET['db'] = 10;
-        $_GET['console'] = '';
-        $_POST['command'] = $command;
+        Request::setGet('db', 10);
+        Request::setGet('console', '');
+        Request::setPost('command', $command);
 
         return $this->ajaxJson();
     }
@@ -2232,7 +2654,7 @@ abstract class RedisTestCase extends TestCase {
         $this->setCsrfToken();
         $this->assertSame('The console is disabled.', $this->consoleAjax('PING')['error']);
 
-        $_GET['tab'] = 'console';
+        Request::setGet('tab', 'console');
         $rendered = (new RedisDashboard(new Template(), $this->client))->dashboard();
 
         $this->assertStringNotContainsString('>Console<', $rendered);
@@ -2250,8 +2672,8 @@ abstract class RedisTestCase extends TestCase {
             $this->consoleAjax($command);
         }
 
-        unset($_POST['command']);
-        $_GET['history'] = '';
+        Request::unsetPost('command');
+        Request::setGet('history', '');
 
         $this->assertSame(['PING', 'DBSIZE'], $this->ajaxJson()['history']);
     }
@@ -2260,9 +2682,9 @@ abstract class RedisTestCase extends TestCase {
      * @throws Exception
      */
     public function testConsoleHistoryWithInvalidCsrf(): void {
-        $_GET['db'] = 10;
-        $_GET['console'] = '';
-        $_GET['history'] = '';
+        Request::setGet('db', 10);
+        Request::setGet('console', '');
+        Request::setGet('history', '');
         $this->setCsrfToken(false);
 
         $this->assertSame('Invalid CSRF token.', $this->ajaxJson()['error']);
@@ -2365,13 +2787,13 @@ abstract class RedisTestCase extends TestCase {
         $tmp_file_path = tempnam(sys_get_temp_dir(), 'pu-');
         file_put_contents($tmp_file_path, $exported_json);
 
-        $_FILES['import'] = [
+        Request::setFile('import', [
             'name'     => 'test_import.json',
             'type'     => 'application/json',
             'tmp_name' => $tmp_file_path,
             'error'    => UPLOAD_ERR_OK,
             'size'     => filesize($tmp_file_path),
-        ];
+        ]);
 
         Http::stopRedirect();
 
@@ -2402,5 +2824,423 @@ abstract class RedisTestCase extends TestCase {
         }
 
         unlink($tmp_file_path);
+    }
+
+    /**
+     * @param array<string, string> $filters
+     *
+     * @return array<int, string>
+     *
+     * @throws Exception
+     */
+    private function filteredKeys(array $filters): array {
+        Request::get($filters);
+        $keys = $this->dashboard->getAllKeys();
+        sort($keys);
+
+        return $keys;
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testKeyFilters(): void {
+        $this->redis->set('pu-filter:small', 'x');
+        $this->redis->set('pu-filter:big', str_repeat('x', 5000));
+        $this->redis->set('pu-filter:ttl', 'x');
+        $this->redis->expire('pu-filter:ttl', 60);
+        $this->redis->rpush('pu-filter:list', 'a', 'b');
+        $this->redis->set('pu-filter*star', 'x');
+        $this->redis->set('other:pu-filter', 'x');
+
+        $this->assertSame(['pu-filter*star', 'pu-filter:big', 'pu-filter:list', 'pu-filter:small', 'pu-filter:ttl'], $this->filteredKeys(['s' => 'pu-filter', 'match' => 'prefix']));
+        // A glob character is matched literally in the prefix mode.
+        $this->assertSame(['pu-filter*star'], $this->filteredKeys(['s' => 'pu-filter*', 'match' => 'prefix']));
+        $this->assertSame(['pu-filter:big', 'pu-filter:small'], $this->filteredKeys(['s' => '^pu-filter:(big|small)$', 'match' => 'regex']));
+        $this->assertSame(['pu-filter:list'], $this->filteredKeys(['s' => 'pu-filter', 'type' => 'list']));
+        $this->assertSame(['pu-filter:ttl'], $this->filteredKeys(['s' => 'pu-filter', 'expin' => '120']));
+        $this->assertNotContains('pu-filter:ttl', $this->filteredKeys(['s' => 'pu-filter', 'noexp' => '1']));
+        $this->assertSame(['pu-filter:big'], $this->filteredKeys(['s' => 'pu-filter:', 'minsize' => '1000']));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testDeleteMatchingKeys(): void {
+        for ($i = 0; $i < 5; $i++) {
+            $this->redis->set('pu-bulk:'.$i, 'x');
+        }
+
+        $this->redis->set('pu-keep', 'x');
+        Request::get(['s' => 'pu-bulk:', 'match' => 'prefix']);
+
+        $message = (string) $this->callPrivate($this->dashboard, 'deleteMatchingKeys');
+
+        $this->assertStringContainsString('5 matching keys have been deleted', $message);
+        $this->assertSame(0, $this->redis->exists('pu-bulk:0'));
+        $this->assertSame(1, $this->redis->exists('pu-keep'));
+    }
+
+    /**
+     * With SCAN, the filters must find matches across the whole keyspace, not only in the first scanned batch.
+     *
+     * @throws Exception
+     */
+    public function testKeyFiltersWithScan(): void {
+        putenv('PCA_REDISOPTIONS_SCANSIZE=3');
+        Config::reset();
+
+        try {
+            for ($i = 0; $i < 10; $i++) {
+                $this->redis->set('pu-scan:'.$i, 'x');
+            }
+
+            for ($i = 0; $i < 20; $i++) {
+                $this->redis->set('pu-other:'.$i, 'x');
+            }
+
+            $this->redis->rpush('pu-scan:list', 'a');
+
+            $partial = new ReflectionProperty($this->dashboard, 'scan_partial');
+
+            // Three matches, the scan size, even though most scanned keys do not match.
+            $this->assertCount(3, $this->filteredKeys(['s' => '^pu-scan:\\d$', 'match' => 'regex']));
+            $this->assertTrue($partial->getValue($this->dashboard));
+
+            $this->assertSame(['pu-scan:list'], $this->filteredKeys(['type' => 'list']));
+            $this->assertFalse($partial->getValue($this->dashboard));
+
+            // Deleting covers every match, not only the listed ones.
+            Request::get(['s' => '^pu-scan:\\d$', 'match' => 'regex']);
+            $message = (string) $this->callPrivate($this->dashboard, 'deleteMatchingKeys');
+
+            $this->assertStringContainsString('10 matching keys have been deleted', $message);
+            $this->assertSame(1, $this->redis->exists('pu-scan:list'));
+            $this->assertSame(1, $this->redis->exists('pu-other:0'));
+        } finally {
+            putenv('PCA_REDISOPTIONS_SCANSIZE');
+            Config::reset();
+        }
+    }
+
+    /**
+     * Read a namespace level the way the browser does, request after request until the cursor is '0'.
+     *
+     * @return array{namespaces: array<string, array<string, mixed>>, direct: int, keys: array<int, string>, requests: int}
+     *
+     * @throws Exception
+     */
+    private function readNamespace(string $prefix): array {
+        $level = ['namespaces' => [], 'direct' => 0, 'keys' => [], 'requests' => 0];
+        $cursor = '0';
+
+        do {
+            $data = $this->dashboard->namespaceStep($prefix, $cursor, 500);
+            $cursor = $data['cursor'];
+            $level['requests']++;
+            $level['direct'] += $data['direct']['count'];
+            array_push($level['keys'], ...array_column($data['keys'], 0));
+
+            foreach ($data['namespaces'] as $namespace) {
+                $known = $level['namespaces'][$namespace['name']] ?? ['count' => 0, 'nested' => false];
+                $level['namespaces'][$namespace['name']] = ['count' => $known['count'] + $namespace['count'], 'nested' => $known['nested'] || $namespace['nested']];
+            }
+        } while ($cursor !== '0');
+
+        ksort($level['namespaces']);
+        sort($level['keys']);
+
+        return $level;
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testNamespaceView(): void {
+        for ($i = 0; $i < 6; $i++) {
+            $this->redis->set('pu-ns:user:'.$i, 'x');
+        }
+
+        $this->redis->set('pu-ns:cache:page:1', str_repeat('x', 100));
+        $this->redis->rpush('pu-ns:queue', 'a');
+        $this->redis->set('pu-ns:config', 'x');
+
+        $expected = [
+            'cache' => ['count' => 1, 'nested' => true],
+            'user'  => ['count' => 6, 'nested' => false],
+        ];
+
+        $level = $this->readNamespace('pu-ns');
+        $this->assertSame($expected, $level['namespaces']);
+        $this->assertSame(['pu-ns:config', 'pu-ns:queue'], $level['keys']);
+
+        // With SCAN, in requests of two keys, the sums are the same.
+        putenv('PCA_REDISOPTIONS_SCANSIZE=1000');
+        Config::reset();
+        (new ReflectionProperty($this->dashboard, 'namespace_batch'))->setValue($this->dashboard, 2);
+
+        try {
+            $level = $this->readNamespace('pu-ns');
+            $this->assertSame($expected, $level['namespaces']);
+            $this->assertSame(2, $level['direct']);
+            $this->assertGreaterThan(1, $level['requests']);
+
+            // The search and the filters apply on every level.
+            Request::get(['type' => 'list']);
+            $this->assertSame(['pu-ns:queue'], $this->readNamespace('pu-ns')['keys']);
+            $this->assertSame([], $this->readNamespace('pu-ns')['namespaces']);
+
+            Request::get(['s' => '*user:[0-2]']); // a glob is the whole pattern, like in the table view
+            $this->assertSame(['user' => ['count' => 3, 'nested' => false]], $this->readNamespace('pu-ns')['namespaces']);
+
+            // Deleting takes the same keys, the other namespaces stay.
+            Request::get([]);
+            $deleted = 0;
+            $cursor = '0';
+
+            do {
+                $step = $this->callPrivate($this->dashboard, 'deleteNamespaceStep', 'pu-ns:user', $cursor);
+                $cursor = $step['cursor'];
+                $deleted += $step['deleted'];
+            } while ($cursor !== '0');
+
+            $this->assertSame(6, $deleted);
+            $this->assertSame(0, $this->redis->exists('pu-ns:user:0'));
+            $this->assertSame(1, $this->redis->exists('pu-ns:cache:page:1'));
+            $this->assertSame(['cache'], array_keys($this->readNamespace('pu-ns')['namespaces']));
+        } finally {
+            putenv('PCA_REDISOPTIONS_SCANSIZE');
+            Config::reset();
+        }
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testMemoryUsage(): void {
+        $this->redis->set('pu-mem:small', 'x');
+        $this->redis->set('pu-mem:big', str_repeat('x', 5000));
+
+        $sizes = $this->redis->memoryUsage(['pu-mem:small', 'pu-mem:gone', 'pu-mem:big']);
+
+        // A removed key is left out, the others keep their order.
+        $this->assertSame(['pu-mem:small', 'pu-mem:big'], array_keys($sizes));
+        $this->assertGreaterThan($sizes['pu-mem:small'], $sizes['pu-mem:big']);
+        $this->assertSame($this->redis->pipelineKeys(['pu-mem:big'])['pu-mem:big']['size'], $sizes['pu-mem:big']);
+
+        // A cluster reads the sizes from the key info, where a removed key has TTL -2.
+        $this->assertSame(['pu-mem:big'], array_keys($this->callPrivate($this->redis, 'existingSizes', $this->redis->pipelineKeys(['pu-mem:gone', 'pu-mem:big']))));
+
+        // Nor does it pass a filter it would match with its size of 0.
+        Request::get(['maxsize' => '100']);
+        $this->assertFalse($this->callPrivate($this->dashboard, 'metaMatches', $this->redis->pipelineKeys(['pu-mem:gone'])['pu-mem:gone'] ?? null, $this->dashboard->keyFilters()));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testCommandsData(): void {
+        $commandstats = [
+            'cmdstat_get'        => ['calls' => '100', 'usec' => '300', 'rejected_calls' => '0', 'failed_calls' => '0'],
+            'cmdstat_config|set' => ['calls' => '4', 'usec' => '8', 'rejected_calls' => '0', 'failed_calls' => '1'],
+        ];
+        $stats = ['keyspace_hits' => 90, 'keyspace_misses' => 10, 'total_commands_processed' => 104, 'total_error_replies' => 3];
+
+        $data = $this->dashboard->commandsData($stats, $commandstats, ['errorstat_ERR' => ['count' => '3']], null);
+        $this->assertSame(['get', 'config set'], array_column($data['commands'], 'name'));
+        $this->assertEqualsWithDelta(3.0, $data['commands'][0]['average'], 0.001); // usec / calls
+        $this->assertEqualsWithDelta(90.0, $data['keyspace']['ratio'], 0.001);
+        $this->assertNull($data['keyspace']['recent']);
+        $this->assertSame(['ERR' => 3], $data['errors']['types']);
+        $this->assertSame(['rejected' => false, 'failed' => true], $data['columns']);
+        $this->assertSame(0, $data['idle']); // nothing to compare with yet
+
+        // Since the previous refresh: the busiest command first, the idle one counted.
+        $data = $this->dashboard->commandsData($stats, $commandstats, [], ['cmdstat_get' => 0.0, 'cmdstat_config|set' => 2.0, 'keyspace_hits' => 3.0, 'keyspace_misses' => 1.0]);
+        $this->assertSame(['config set', 'get'], array_column($data['commands'], 'name'));
+        $this->assertEqualsWithDelta(100.0, $data['commands'][0]['share'], 0.001);
+        $this->assertSame(1, $data['idle']);
+        $this->assertEqualsWithDelta(75.0, $data['keyspace']['recent'], 0.001);
+    }
+
+    public function testServerFeatures(): void {
+        $server = ['version' => '6.2.0', 'policy' => 'noeviction', 'keys' => true, 'memory' => true, 'hash_ttl' => false, 'latency_threshold' => 0, 'json' => false, 'vectorset' => false];
+        $available = fn (array $server): array => array_column($this->dashboard->serverFeatures($server), 'available', 'label');
+
+        $old = $available($server);
+        $this->assertFalse($old['Browsing without touching']);
+        $this->assertTrue($old['Type filter in SCAN']);
+        $this->assertFalse($old['Hot keys by use']);
+        $this->assertFalse($old['Latency monitor']);
+
+        $new = $available(['version' => '8.0.0', 'policy' => 'allkeys-lfu', 'hash_ttl' => true, 'latency_threshold' => 100, 'json' => true, 'vectorset' => true] + $server);
+        $this->assertNotContains(false, $new);
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testCommandsClientsAndMoreInfoTabs(): void {
+        $tabs = ['commands' => 'Hide idle commands', 'clients' => 'Filter by address, name, user or command', 'moreinfo' => 'Detected features'];
+
+        foreach ($tabs as $tab => $text) {
+            Request::get(['db' => 10, 'tab' => $tab]);
+            $this->assertStringContainsString($text, $this->dashboard->dashboard(), $tab);
+        }
+
+        // The Commands tab reloads only its table.
+        Request::get(['db' => 10, 'tab' => 'commands', 'ajax' => '', 'commands' => '']);
+        $table = $this->dashboard->ajax();
+        $this->assertStringContainsString('Keyspace', $table);
+        $this->assertStringNotContainsString('Hide idle commands', $table);
+    }
+
+    /**
+     * @throws ReflectionException
+     */
+    public function testClusterScanCursor(): void {
+        $this->assertSame([0, '0'], $this->callPrivate($this->redis, 'splitClusterCursor', '0'));
+        $this->assertSame([2, '1536'], $this->callPrivate($this->redis, 'splitClusterCursor', '2:1536'));
+
+        $this->assertSame('1:77', $this->callPrivate($this->redis, 'clusterCursor', 1, '77', 3));
+        $this->assertSame('2:0', $this->callPrivate($this->redis, 'clusterCursor', 1, '0', 3)); // the next master
+        $this->assertSame('0', $this->callPrivate($this->redis, 'clusterCursor', 2, '0', 3)); // all done
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testNamespaceViewSkipsTheKeyList(): void {
+        Request::get(['view' => 'namespaces', 'tab' => 'keys']);
+        $data = $this->callPrivate($this->dashboard, 'keysTab');
+
+        $this->assertSame([], $data['keys']);
+        $this->assertNull($data['key_filters']['matching']);
+        $this->assertSame($data['all_keys'], $data['namespace_total']);
+
+        Request::setGet('s', 'pu-');
+        $this->assertNull($this->callPrivate($this->dashboard, 'keysTab')['namespace_total']);
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testBinaryValueCannotBeEdited(): void {
+        $key = 'pu-binary';
+        $this->redis->set($key, "\x00\x01\xff\xfe binary \x80");
+
+        Request::get(['db' => 10, 'view' => 'key', 'key' => $key]);
+        $view = $this->dashboard->ajax();
+
+        $this->assertStringContainsString('Binary value, it cannot be edited as text.', $view);
+
+        Request::get(['db' => 10, 'form' => 'edit', 'key' => $key]);
+        $form = (string) $this->callPrivate($this->dashboard, 'form');
+
+        $this->assertStringContainsString('This value is binary data', $form);
+        $this->assertStringNotContainsString('<textarea', $form);
+    }
+
+    /**
+     * The key list reads HLEN, SCARD, ... for its columns, which would reset the idle time of every listed key.
+     *
+     * @throws Exception
+     */
+    public function testBrowsingDoesNotTouchKeys(): void {
+        $version = (string) ($this->redis->getInfo('server')['redis_version'] ?? '0');
+
+        if (self::$is_cluster || version_compare($version, '7.2.0', '<')) {
+            self::markTestSkipped('CLIENT NO-TOUCH requires Redis >= 7.2 (checked on a single node), the server runs '.$version.'.');
+        }
+
+        $info = $this->redis instanceof Predis ? $this->redis->executeRaw(['CLIENT', 'INFO']) : $this->redis->rawCommand('CLIENT', 'INFO');
+
+        $this->assertMatchesRegularExpression('/\bflags=\S*T/', (string) $info);
+    }
+
+    public function testKeyPattern(): void {
+        $this->assertSame('user:{id}:posts', $this->dashboard->keyPattern('user:12:posts', ':'));
+        $this->assertSame('doc:{uuid}', $this->dashboard->keyPattern('doc:550e8400-e29b-41d4-a716-446655440000', ':'));
+        $this->assertSame('session:{hash}', $this->dashboard->keyPattern('session:'.md5('x'), ':'));
+        $this->assertSame('log:{date}:{id}', $this->dashboard->keyPattern('log:2026-11-23:7', ':'));
+        // Letters glued to a number are part of a name, not an id.
+        $this->assertSame('page2:v3', $this->dashboard->keyPattern('page2:v3', ':'));
+        $this->assertSame('cache.{id}', $this->dashboard->keyPattern('cache.15', ':'));
+        // 16 digits are a hash, not an id.
+        $this->assertSame('token:{hash}', $this->dashboard->keyPattern('token:1234567890123456', ':'));
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testPipelineAccessMode(): void {
+        $this->redis->set('pu-access', 'x');
+
+        $info = $this->redis->pipelineKeys(['pu-access'], true)['pu-access'];
+
+        $this->assertArrayHasKey('freq', $info);
+        $this->assertArrayHasKey('idle', $info);
+        // One of the two is tracked, depending on the maxmemory-policy.
+        $this->assertTrue(is_int($info['freq']) || is_int($info['idle']));
+        $this->assertArrayNotHasKey('freq', $this->redis->pipelineKeys(['pu-access'])['pu-access']);
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testAnalysisTabStreamsTheSampleWithPatterns(): void {
+        for ($i = 0; $i < 30; $i++) {
+            $this->redis->set('pu-pattern:user:'.$i, str_repeat('x', 10 + $i));
+        }
+
+        Request::get(['db' => 10, 'tab' => 'analysis', 'analyze' => '1', 'pattern' => 'pu-pattern:*', 'sample' => '1000']);
+        $data = $this->callPrivate($this->dashboard, 'analysisTab');
+
+        $this->assertIsArray($data);
+        $this->assertSame(30, $data['analysis']['summary']['scanned']);
+        $this->assertSame('pu-pattern:user:{id}', $data['analysis']['patterns'][0]['name']);
+        $this->assertSame(30, $data['analysis']['patterns'][0]['count']);
+        // The scan saw every matching key, so nothing is estimated.
+        $this->assertEqualsWithDelta(1.0, $data['analysis']['scale'], PHP_FLOAT_EPSILON);
+        $this->assertArrayHasKey('encoding', $data['analysis']['top_memory'][0]);
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testAnalysisSampleSmallerThanTheMatches(): void {
+        for ($i = 0; $i < 300; $i++) {
+            $this->redis->set('pu-sampled:'.$i, 'x');
+        }
+
+        Request::get(['db' => 10, 'tab' => 'analysis', 'analyze' => '1', 'pattern' => 'pu-sampled:*', 'sample' => '100']);
+        $data = $this->callPrivate($this->dashboard, 'analysisTab');
+
+        $this->assertIsArray($data);
+        $this->assertSame(100, $data['analysis']['summary']['scanned']);
+        // A slice of the keys that match a pattern cannot be scaled to the database.
+        $this->assertNull($data['analysis']['scale']);
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function testHotKeysTab(): void {
+        for ($i = 0; $i < 10; $i++) {
+            $this->redis->set('pu-hot:item:'.$i, 'x');
+        }
+
+        Request::get(['db' => 10, 'tab' => 'hotkeys', 'hot' => '1', 'pattern' => 'pu-hot:*', 'sample' => '1000']);
+        $data = $this->callPrivate($this->dashboard, 'hotkeysTab');
+
+        $this->assertIsArray($data);
+        $this->assertNotNull($data['hot']);
+        $this->assertContains($data['hot']['metric'], ['freq', 'idle']);
+        $this->assertCount(10, $data['hot']['top']);
+        $this->assertSame('pu-hot:item:{id}', $data['hot']['patterns'][0]['name']);
+        $this->assertSame(10, $data['hot']['patterns'][0]['count']);
+
+        Request::setGet('pattern', 'pu-nothing:*');
+        $this->assertSame('No keys matched the pattern.', $this->callPrivate($this->dashboard, 'hotkeysTab')['tab_message'] ?? null);
     }
 }

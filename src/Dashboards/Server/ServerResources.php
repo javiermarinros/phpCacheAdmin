@@ -16,37 +16,45 @@ use Throwable;
 
 trait ServerResources {
     /**
-     * @return array{title: string, data: array<int|string, mixed>}
+     * Last /proc/stat sample, kept in the cache file for the next refresh.
+     *
+     * @var array{total: int, idle: int, time: float}|null
      */
-    private function resourcesPanel(): array {
+    private ?array $cpu_sample = null;
+
+    /**
+     * CPU, RAM and disk of the machine, what this system can tell.
+     *
+     * @return array<int, array{label: string, value: string, note: string, percent: float|null}>
+     */
+    private function resourceTiles(): array {
         $stats = $this->cachedStats();
-        $data = [];
+        $tiles = [];
 
-        $cpu = $stats['cpu'] ?? null;
-
-        if (is_int($cpu)) {
-            $data[] = ['CPU usage', $cpu.'%', $cpu];
+        if (is_int($stats['cpu'] ?? null)) {
+            $tiles[] = ['label' => 'CPU usage', 'value' => $stats['cpu'].'%', 'note' => 'all cores', 'percent' => (float) $stats['cpu']];
         }
 
-        $memory = $stats['memory'] ?? null;
+        foreach (['memory' => 'RAM', 'disk' => 'Disk'] as $name => $label) {
+            $usage = $stats[$name] ?? null;
 
-        if (is_array($memory) && (int) $memory['total'] > 0) {
-            $usage = round(((int) $memory['used'] / (int) $memory['total']) * 100, 2);
-            $data[] = ['RAM', Format::bytes((int) $memory['used']).' / '.Format::bytes((int) $memory['total'], 0).' ('.$usage.'%)', $usage];
-            $data['RAM free'] = Format::bytes((int) $memory['free']);
+            if (is_array($usage) && (int) $usage['total'] > 0) {
+                $tiles[] = $this->usageTile($label, (int) $usage['used'], (int) $usage['total']);
+            }
         }
 
-        $disk = $stats['disk'] ?? null;
+        return $tiles;
+    }
 
-        if (is_array($disk) && (int) $disk['total'] > 0) {
-            $usage = round(((int) $disk['used'] / (int) $disk['total']) * 100, 2);
-            $data[] = ['Disk', Format::bytes((int) $disk['used']).' / '.Format::bytes((int) $disk['total'], 0).' ('.$usage.'%)', $usage];
-            $data['Disk free'] = Format::bytes((int) $disk['free']);
-        }
-
+    /**
+     * @return array{label: string, value: string, note: string, percent: float}
+     */
+    private function usageTile(string $label, int $used, int $total): array {
         return [
-            'title' => 'System resources',
-            'data'  => $data,
+            'label'   => $label,
+            'value'   => Format::bytes($used),
+            'note'    => 'of '.Format::bytes($total, 0).', '.Format::bytes($total - $used).' free',
+            'percent' => round($used / $total * 100, 1),
         ];
     }
 
@@ -58,20 +66,28 @@ trait ServerResources {
         $file = $dir.'/pca_server_resources_'.md5(__DIR__).'.json';
 
         try {
+            $cached = null;
 
-            if (is_readable($file) && (time() - (int) filemtime($file)) < 5) {
+            if (is_readable($file)) {
                 $cached = json_decode((string) file_get_contents($file), true, 512, JSON_THROW_ON_ERROR);
 
-                if (is_array($cached)) {
+                if (is_array($cached) && (time() - (int) filemtime($file)) < 5) {
                     return $cached;
                 }
             }
 
+            // An older file still has the CPU sample of the last refresh.
+            $previous = is_array($cached) && is_array($cached['cpu_sample'] ?? null) ? $cached['cpu_sample'] : null;
+
             $stats = [
-                'cpu'    => $this->cpuUsage(),
+                'cpu'    => $this->cpuUsage($previous),
                 'memory' => $this->systemMemory(),
                 'disk'   => $this->diskUsage(),
             ];
+
+            if ($this->cpu_sample !== null) {
+                $stats['cpu_sample'] = $this->cpu_sample;
+            }
 
             $json = json_encode($stats, JSON_THROW_ON_ERROR);
 
@@ -99,46 +115,56 @@ trait ServerResources {
         return ['total' => (int) $total, 'used' => (int) ($total - $free), 'free' => (int) $free];
     }
 
-    private function cpuUsage(): ?int {
+    /**
+     * @param array<string, mixed>|null $previous CPU sample of the last refresh.
+     */
+    private function cpuUsage(?array $previous = null): ?int {
         if (PHP_OS_FAMILY === 'Linux') {
-            return $this->linuxCpuUsage();
+            return $this->linuxCpuUsage($previous);
         }
 
         if (PHP_OS_FAMILY === 'Windows') {
             return $this->windowsStats()['cpu'];
         }
 
-        $command = match (PHP_OS_FAMILY) {
-            'Darwin' => 'ps -A -o %cpu | awk \'{s+=$1} END {print s}\'',
-            'BSD' => 'top -b -d 2 | grep "CPU: " | tail -1 | awk \'{print $10}\' | grep -Eo \'[0-9]+\.[0-9]+\' | awk \'{ print 100 - $1 }\'',
-            default => null,
-        };
-
-        if ($command === null) {
-            return null;
-        }
-
-        $output = $this->shell($command);
-
-        if ($output === null) {
-            return null;
-        }
-
-        $usage = (float) $output;
-
         if (PHP_OS_FAMILY === 'Darwin') {
+            $usage = $this->darwinStats()['cpu'];
+
             // ps reports %cpu per core, normalize the sum to 0-100 across all cores.
-            $usage /= max(1, $this->intShell('sysctl -n hw.logicalcpu'));
+            return $usage === null ? null : min(100, max(0, (int) round($usage / max(1, $this->darwinStats()['cores']))));
         }
 
-        return min(100, max(0, (int) round($usage)));
+        if (PHP_OS_FAMILY !== 'BSD') {
+            return null;
+        }
+
+        $output = $this->shell('top -b -d 2 | grep "CPU: " | tail -1 | awk \'{print $10}\' | grep -Eo \'[0-9]+\.[0-9]+\' | awk \'{ print 100 - $1 }\'');
+
+        return $output === null ? null : min(100, max(0, (int) round((float) $output)));
     }
 
-    private function linuxCpuUsage(): ?int {
+    /**
+     * Usage since the last refresh sample when it is recent, otherwise measured over 0.2 s.
+     *
+     * @param array<string, mixed>|null $previous
+     */
+    private function linuxCpuUsage(?array $previous): ?int {
         $first = $this->readProcStat();
 
         if ($first === null) {
             return null;
+        }
+
+        $first['time'] = microtime(true);
+        $this->cpu_sample = $first;
+
+        if (isset($previous['total'], $previous['idle'], $previous['time'])) {
+            $age = $first['time'] - (float) $previous['time'];
+            $usage = $age > 0 && $age <= 60 ? $this->cpuPercent(['total' => (int) $previous['total'], 'idle' => (int) $previous['idle']], $first) : null;
+
+            if ($usage !== null) {
+                return $usage;
+            }
         }
 
         usleep(200000);
@@ -148,6 +174,16 @@ trait ServerResources {
             return null;
         }
 
+        $this->cpu_sample = $second + ['time' => microtime(true)];
+
+        return $this->cpuPercent($first, $second);
+    }
+
+    /**
+     * @param array{total: int, idle: int} $first
+     * @param array{total: int, idle: int} $second
+     */
+    private function cpuPercent(array $first, array $second): ?int {
         $total = $second['total'] - $first['total'];
         $idle = $second['idle'] - $first['idle'];
 
@@ -156,6 +192,34 @@ trait ServerResources {
         }
 
         return min(100, max(0, (int) round((1 - $idle / $total) * 100)));
+    }
+
+    /**
+     * All macOS values from one shell call.
+     *
+     * @return array{cpu: float|null, cores: int, memsize: int, pagesize: int, vm_stat: string}
+     */
+    private function darwinStats(): array {
+        static $stats = null;
+
+        if ($stats !== null) {
+            return $stats;
+        }
+
+        $separator = '__PCA_SEPARATOR__';
+        $output = (string) $this->shell(
+            'ps -A -o %cpu | awk \'{s+=$1} END {print s}\'; echo '.$separator.'; sysctl -n hw.logicalcpu hw.memsize hw.pagesize; echo '.$separator.'; vm_stat'
+        );
+        $parts = array_map(trim(...), explode($separator, $output));
+        $sysctl = preg_split('/\s+/', $parts[1] ?? '') ?: [];
+
+        return $stats = [
+            'cpu'      => ($parts[0] ?? '') !== '' ? (float) $parts[0] : null,
+            'cores'    => (int) ($sysctl[0] ?? 0),
+            'memsize'  => (int) ($sysctl[1] ?? 0),
+            'pagesize' => (int) ($sysctl[2] ?? 0),
+            'vm_stat'  => $parts[2] ?? '',
+        ];
     }
 
     /**
@@ -185,13 +249,12 @@ trait ServerResources {
 
         switch (PHP_OS_FAMILY) {
             case 'Darwin':
-                $sizes = preg_split('/\s+/', trim((string) $this->shell('sysctl -n hw.memsize hw.pagesize'))) ?: [];
-                $total = (int) ($sizes[0] ?? 0);
-                $pagesize = (int) ($sizes[1] ?? 0) ?: $this->intShell('pagesize');
-                $vm_stat = (string) $this->shell('vm_stat');
+                $darwin = $this->darwinStats();
+                $total = $darwin['memsize'];
+                $pagesize = $darwin['pagesize'] ?: $this->intShell('pagesize');
+                $vm_stat = $darwin['vm_stat'];
 
-                // Match Activity Monitor's "Memory Used" = App + Wired + Compressed. Free/inactive/file-backed
-                // pages are reclaimable cache and must not be counted, otherwise usage looks near 100%.
+                // Like Activity Monitor's "Memory Used" (App + Wired + Compressed), the reclaimable cache is not counted.
                 $used_pages = $this->vmStatPages($vm_stat, 'Anonymous pages')
                     - $this->vmStatPages($vm_stat, 'Pages purgeable')
                     + $this->vmStatPages($vm_stat, 'Pages wired down')
@@ -350,7 +413,7 @@ trait ServerResources {
             return null;
         }
 
-        // Prepend the standard system paths so tools like sysctl (/usr/sbin) resolve even under a restricted PATH (some PHP-FPM setups).
+        // Add the system paths, so tools like sysctl work under a restricted PATH (some PHP-FPM setups).
         if (PHP_OS_FAMILY !== 'Windows') {
             $command = 'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"; '.$command;
         }

@@ -18,6 +18,7 @@
 - Clean, responsive interface with a **Dark Mode**.
 - Switch between multiple configured servers for Redis, Memcached.
 - **Table or tree view** of the key list, grouped by a configurable separator.
+- **Namespace view** for Redis, Memcached and APCu (also on remote servers): key prefixes with their key count and memory, biggest first, on any database size.
 - Back up and restore your data.
 - Quickly find keys across your cache.
 - View any key's details in a **modal** without leaving the list.
@@ -25,6 +26,7 @@
 - **Converters** (gzip, zlib, ...) and **formatters** (unserialize) are applied automatically when a value is displayed.
 - Optional **login page** with basic authentication (enabled by defining users in `authusers`).
 - **Read-only mode** that hides and blocks everything destructive.
+- Optional **audit log** of every change, with the user and IP.
 - **No composer required to run**.
 - **Docker ready**.
 
@@ -36,8 +38,7 @@
 - Search within a key's sub-items (hash fields, set/list/sorted set members).
 - **Stream consumer groups** with their consumers, pending entries, lag, and the oldest entry still waiting for an acknowledgement.
 - **Analysis** of the keyspace, next to the size distribution of every key in the database that the server tracks on its own (Redis >= 8).
-- **Size** of a SCAN sample grouped by key pattern (numbers read as `{id}`), with each pattern's memory, average and largest key, TTLs, the estimate for the whole database, and the biggest keys with their encoding.
-- **Hot keys** of a SCAN sample by the LFU access counter (OBJECT FREQ), like `redis-cli --hotkeys`, also per key pattern. Under a non-LFU policy it ranks by idle time instead.
+- **Hot keys** of a sample by the LFU access counter (OBJECT FREQ), like `redis-cli --hotkeys`, also per key pattern. Under other policies it ranks by idle time.
 - **Latency** with the events recorded by the latency monitor and their history, per-command latency percentiles, and the advice of LATENCY / MEMORY DOCTOR.
 - **Clients** list of the connected clients with their idle time, memory and last command, and the option to disconnect any of them.
 - **Profiler** to watch commands as they run, live, via MONITOR. Watches every node at once in a cluster.
@@ -138,6 +139,9 @@ only the statistics and the key names. Still, those include file paths and key n
 The token goes in a header, it does not end up in the access logs.
 The realpath cache belongs to one PHP process, so it is the one of the worker that answered the request, the same as the local one.
 
+pca-remote.php and phpCacheAdmin only need the same major protocol version (`PROTOCOL` in the file), an update within it
+is optional: an older pca-remote.php still works, e.g. it sends the full key entries where a newer one sends only their sizes.
+
 ## Cronjob
 
 You can add these links to your cronjob to collect metrics when the dashboard is not open:
@@ -216,6 +220,7 @@ Other:
 - `PCA_AUTHUSERS` Users for the login page as JSON, e.g. `{"admin":"your-password"}`. Auth is off while it is empty. Passwords can be `password_hash()` hashes.
 - `PCA_AUTHTOKEN` Token for the metrics cronjob, see [Cronjob](#cronjob).
 - `PCA_SETTINGS` Set it to `true` to show the settings modal, servers and options can then be changed in the UI. They are saved to `PCA_SETTINGSFILE` (default `tmp/settings.php`) and loaded over config.php, ENV variables still win (optional).
+- `PCA_AUDITLOG` File to log every requested change to, one JSON line each (optional, off by default).
 - `PCA_ALLOWEDHOSTS` Accept only these hosts as JSON, e.g. `["127.0.0.1","localhost"]`. Recommended when running locally without auth, it protects against DNS rebinding (optional).
 - `PCA_CONSOLE` Set it to `false` to remove the consoles (optional).
 - `PCA_READONLY` Set it to `true` to block every destructive action (optional).

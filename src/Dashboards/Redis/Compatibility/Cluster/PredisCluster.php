@@ -14,6 +14,7 @@ use Predis\Client as PredisClient;
 use Predis\Cluster\RedisStrategy;
 use Predis\Collection\Iterator\Keyspace;
 use Predis\Command\RawCommand;
+use Predis\Connection\ConnectionInterface;
 use Predis\NotSupportedException;
 use Predis\Response\Status;
 use RobiNN\Pca\Dashboards\DashboardException;
@@ -22,6 +23,7 @@ use RobiNN\Pca\Dashboards\Redis\Compatibility\RedisCompatibilityInterface;
 use RobiNN\Pca\Dashboards\Redis\Compatibility\RedisExtra;
 use RuntimeException;
 use Throwable;
+use Traversable;
 
 /**
  * @method bool restore(string $key, int $ttl, string $value)
@@ -160,31 +162,72 @@ class PredisCluster extends PredisClient implements RedisCompatibilityInterface 
         return $keys;
     }
 
-    /**
-     * The cursor is "node index:node cursor", the masters are scanned one after another.
-     *
-     * @return array{0: string, 1: array<int, string>}
-     */
-    public function scanStep(string $pattern, int $count, string $cursor): array {
-        $nodes = array_values($this->nodes);
-        [$index, $node_cursor] = str_contains($cursor, ':') ? explode(':', $cursor, 2) : [0, $cursor];
-        $index = (int) $index;
+    public function noTouch(): void {
+        $command = ['CLIENT', 'NO-TOUCH', 'ON'];
 
-        if (!isset($nodes[$index])) {
-            return ['0', []];
+        $cluster = $this->getConnection();
+
+        if ($cluster instanceof Traversable) {
+            foreach ($cluster as $connection) {
+                try {
+                    if ($connection instanceof ConnectionInterface) {
+                        $connection->executeCommand(RawCommand::create(...$command));
+                    }
+                } catch (Throwable) {
+                    // Older than 7.2.
+                }
+            }
         }
 
-        [$next, $keys] = $nodes[$index]->scan($node_cursor, ['MATCH' => $pattern, 'COUNT' => $count]);
-
-        if ((string) $next !== '0') {
-            return [$index.':'.$next, $keys];
+        foreach ($this->nodes as $node) {
+            try {
+                $node->executeRaw($command);
+            } catch (Throwable) {
+                // Older than 7.2.
+            }
         }
-
-        return [isset($nodes[$index + 1]) ? ($index + 1).':0' : '0', $keys];
     }
 
-    public function listRem(string $key, string $value, int $count): int {
-        return $this->lrem($key, $count, $value);
+    /**
+     * The type is not passed on, the keyspace iterator does not support it.
+     *
+     * @return iterable<string, array<int, string>>
+     */
+    public function scanBatches(string $pattern, int $count, ?string $type = null, string $cursor = '0'): iterable {
+        $node_count = count($this->nodes);
+        [$first, $node_cursor] = $this->splitClusterCursor($cursor);
+
+        for ($index = $first; $index < $node_count; $index++) {
+            $node_cursor = $index === $first ? $node_cursor : '0';
+
+            do {
+                [$node_cursor, $keys] = $this->nodes[$index]->scan($node_cursor, ['MATCH' => $pattern, 'COUNT' => $count]);
+                $node_cursor = (string) $node_cursor;
+
+                yield $this->clusterCursor($index, $node_cursor, $node_count) => array_map(strval(...), (array) $keys);
+            } while ($node_cursor !== '0');
+        }
+    }
+
+    /**
+     * @return iterable<int, array<int|string, string>>
+     */
+    public function collectionScan(string $type, string $key, int $count): iterable {
+        $cursor = '0';
+
+        do {
+            [$cursor, $batch] = $type === 'hash' ? $this->hscan($key, $cursor, ['COUNT' => $count]) : $this->sscan($key, $cursor, ['COUNT' => $count]);
+
+            if (is_array($batch) && $batch !== []) {
+                yield $batch;
+            }
+        } while ((string) $cursor !== '0');
+    }
+
+    public function listRemoveIndex(string $key, int $index, string $sha1 = ''): int {
+        [$script, $args] = $this->listRemoveScript($index, $sha1);
+
+        return (int) $this->eval($script, 1, $key, ...$args);
     }
 
     /**
@@ -277,22 +320,29 @@ class PredisCluster extends PredisClient implements RedisCompatibilityInterface 
     /**
      * @param array<int, string> $keys
      *
+     * @return array<int|string, int>
+     */
+    public function memoryUsage(array $keys): array {
+        return $this->existingSizes($this->pipelineKeys($keys));
+    }
+
+    /**
+     * @param array<int, string> $keys
+     *
      * @return array<string, mixed>
      */
     public function pipelineKeys(array $keys, bool $access = false): array {
-        $lua_script = file_get_contents(__DIR__.'/../get_key_info.lua');
+        $script_sha = $this->keyInfoSha(function (string $script): mixed {
+            $sha = null;
 
-        if ($lua_script === false) {
-            return [];
-        }
+            foreach ($this->nodes as $node) {
+                $sha = $node->script('load', $script);
+            }
 
-        $script_sha = null;
+            return $sha;
+        });
 
-        foreach ($this->nodes as $node) {
-            $script_sha = $node->script('load', $lua_script);
-        }
-
-        if (empty($script_sha)) {
+        if ($script_sha === null) {
             return [];
         }
 
@@ -556,24 +606,38 @@ class PredisCluster extends PredisClient implements RedisCompatibilityInterface 
      * @throws Exception
      */
     public function jsonGet(string $key): string {
-        return (string) $this->json('jsonget', $key, [$key]);
+        return (string) $this->keyCommand('jsonget', $key, [$key]);
     }
 
     /**
      * @throws Exception
      */
     public function jsonSet(string $key, mixed $path): bool {
-        return (string) $this->json('jsonset', $key, [$key, '$', $path]) === 'OK';
+        return (string) $this->keyCommand('jsonset', $key, [$key, '$', $path]) === 'OK';
     }
 
     /**
-     * Predis cannot route JSON.* commands on its own, so the slot is computed from the key and set on the (native) command explicitly.
+     * @throws Exception
+     */
+    public function copyKey(string $key, string $target): bool {
+        return (int) $this->keyCommand('copy', $key, [$key, $target]) === 1;
+    }
+
+    /**
+     * @throws Exception
+     */
+    public function renameNx(string $key, string $target): bool {
+        return (int) $this->keyCommand('renamenx', $key, [$key, $target]) === 1;
+    }
+
+    /**
+     * For the commands Predis cannot route (JSON.*, RENAMENX, COPY), the slot is set on the command from the key.
      *
      * @param array<int, mixed> $arguments
      *
      * @throws Exception
      */
-    private function json(string $id, string $key, array $arguments): mixed {
+    private function keyCommand(string $id, string $key, array $arguments): mixed {
         $command = $this->createCommand($id, $arguments);
         $command->setSlot((new RedisStrategy())->getSlotByKey($key));
 

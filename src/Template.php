@@ -24,22 +24,26 @@ class Template {
     private ?Environment $twig = null;
 
     /**
-     * All global names must be registered before the first render, Twig doesn't allow adding new globals to an initialized environment.
+     * All global names must be registered before the first render, Twig cannot add them later.
      *
      * @var array<string, bool|int|string>
      */
     private array $globals = [
-        'modals'         => '',
-        'current'        => '',
-        'readonly'       => false,
-        'alerts'         => '',
-        'side'           => '',
-        'servers'        => '',
-        'search_value'   => '',
-        'separator'      => '',
-        'sortdir'        => '',
-        'sortcol'        => '',
-        'page_sort_only' => false,
+        'modals'          => '',
+        'current'         => '',
+        'readonly'        => false,
+        'server_readonly' => false,
+        'server_color'    => '',
+        'server_name'     => '',
+        'title_server'    => '',
+        'alerts'          => '',
+        'side'            => '',
+        'servers'         => '',
+        'search_value'    => '',
+        'separator'       => '',
+        'sortdir'         => '',
+        'sortcol'         => '',
+        'page_sort_only'  => false,
     ];
 
     /**
@@ -138,9 +142,7 @@ class Template {
 
         $twig->addFunction(new TwigFunction('asset', static function (string $file): string {
             $full_path = __DIR__.'/../'.$file;
-            // A hash of the content, not filemtime(): some hosts (App Engine, images built with fixed dates) give every
-            // file the same mtime, so the browser would keep an old script after an update.
-            $version = is_file($full_path) ? substr(hash_file('xxh3', $full_path), 0, 8) : Admin::VERSION;
+            $version = is_file($full_path) ? substr((string) hash_file('xxh3', $full_path), 0, 8) : Admin::VERSION;
 
             return Config::get('pcapath', '').$file.'?v='.$version;
         }));
@@ -156,7 +158,6 @@ class Template {
         $twig->addFilter(new TwigFilter('time', Format::time(...)));
         $twig->addFilter(new TwigFilter('timediff', Format::timeDiff(...)));
         $twig->addFilter(new TwigFilter('seconds', Format::seconds(...)));
-        $twig->addFilter(new TwigFilter('countdown', Format::countdown(...)));
         $twig->addFilter(new TwigFilter('base64', static fn (string $string): string => base64_encode($string)));
         $twig->addFilter(new TwigFilter('snake_case', Helpers::snakeCase(...)));
 

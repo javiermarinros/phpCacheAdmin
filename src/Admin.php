@@ -11,7 +11,7 @@ namespace RobiNN\Pca;
 use RobiNN\Pca\Dashboards\DashboardInterface;
 
 class Admin {
-    public const VERSION = '2.7.4';
+    public const VERSION = '2.8.0';
 
     private readonly Template $template;
 
@@ -42,6 +42,23 @@ class Admin {
         return array_key_exists($current, $this->dashboards) ? $current : array_key_first($this->dashboards);
     }
 
+    /**
+     * The selected server of a dashboard with a server list, e.g. 'redis' or 'memcached'.
+     *
+     * @return array<string, mixed>|null
+     */
+    private function currentServer(string $dashboard): ?array {
+        $servers = Config::get($dashboard, []);
+
+        if (!is_array($servers) || $servers === [] || !array_is_list($servers)) {
+            return null;
+        }
+
+        $server = $servers[Http::get('server', 0)] ?? $servers[0];
+
+        return is_array($server) ? $server : null;
+    }
+
     public function render(): string {
         Http::securityHeaders();
 
@@ -58,11 +75,18 @@ class Admin {
         $this->template->addGlobal('current', $current);
 
         $applies = (bool) ($info['readonly'] ?? true);
-        $this->template->addGlobal('readonly', ReadonlyMode::blocks($applies));
+        $server = $this->currentServer($current);
+        $this->template->addGlobal('readonly', ReadonlyMode::blocks($applies, $server));
+        $this->template->addGlobal('server_readonly', $applies && ($server['readonly'] ?? false));
+        $this->template->addGlobal('server_color', Helpers::serverColor($server['color'] ?? null) ?? '');
+        $this->template->addGlobal('server_name', (string) ($server['name'] ?? $server['host'] ?? $info['title']));
+        $this->template->addGlobal('title_server', (string) ($server['name'] ?? $server['host'] ?? ''));
 
-        if (($blocked = ReadonlyMode::guard($applies)) !== null) {
+        if (($blocked = ReadonlyMode::guard($applies, $server)) !== null) {
             return $blocked;
         }
+
+        AuditLog::record($current, $server);
 
         if (isset($_GET['ajax'])) {
             if (isset($_GET['authsetup'])) { // Not a dashboard action, the notice is a part of the layout.
@@ -92,7 +116,7 @@ class Admin {
             'logout_user'  => Auth::user(),
             'auth_warning' => Auth::showWarning(),
             'auth_setup'   => AuthSetup::isAllowed(),
-            'settings'     => Settings::isEnabled() ? Settings::view() : null,
+            'settings'     => Settings::isEnabled() ? Settings::view($this->dashboards) : null,
             'version'      => self::VERSION,
             'repo'         => 'https://github.com/RobiNN1/phpCacheAdmin',
             'dashboard'    => $dashboard->dashboard(),

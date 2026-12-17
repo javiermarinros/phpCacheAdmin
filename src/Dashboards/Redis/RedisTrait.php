@@ -16,6 +16,7 @@ use RobiNN\Pca\Dashboards\DashboardException;
 use RobiNN\Pca\Format;
 use RobiNN\Pca\Helpers;
 use RobiNN\Pca\Http;
+use RobiNN\Pca\KeyNamespaces;
 use RobiNN\Pca\Paginator;
 
 trait RedisTrait {
@@ -23,10 +24,12 @@ trait RedisTrait {
     use RedisPanels;
     use RedisHealth;
     use RedisAnalysis;
-    use RedisKeyStats;
+    use RedisHotKeys;
+    use RedisCommands;
     use RedisLatency;
     use RedisClients;
     use RedisKeyView;
+    use RedisCollections;
     use RedisKeysList;
     use RedisStreamGroups;
     use RedisVectorSet;
@@ -40,8 +43,8 @@ trait RedisTrait {
     private array $tabs = [
         'keys'     => 'Keys',
         'analysis' => 'Analysis',
-        'size'     => 'Size',
         'hotkeys'  => 'Hot keys',
+        'commands' => 'Commands',
         'slowlog'  => 'Slow Log',
         'latency'  => 'Latency',
         'metrics'  => 'Metrics',
@@ -78,10 +81,68 @@ trait RedisTrait {
                 $info += Helpers::getExtIniInfo('redis');
             }
 
-            return ['array' => Helpers::convertTypesToString($info)];
+            return ['array' => Helpers::convertTypesToString($info)] + $this->detectedFeatures($info);
         } catch (Exception $e) {
             return ['tab_error' => $e->getMessage()];
         }
+    }
+
+    /**
+     * @param array<string, mixed> $info
+     *
+     * @return array{version: string, features: array<int, array{label: string, available: bool, note: string}>}
+     *
+     * @throws Exception
+     */
+    private function detectedFeatures(array $info): array {
+        $version = (string) ($info['server']['redis_version'] ?? '');
+
+        try {
+            $threshold = $this->isCommandSupported('CONFIG') ? $this->latencyThreshold() : null;
+        } catch (Exception) {
+            $threshold = null; // e.g. no @admin permission
+        }
+
+        return [
+            'version'  => $version,
+            'features' => $this->serverFeatures([
+                'version'           => $version,
+                'policy'            => (string) ($info['memory']['maxmemory_policy'] ?? ''),
+                'keys'              => $this->isCommandSupported('KEYS'),
+                'memory'            => $this->isCommandSupported('MEMORY'),
+                'hash_ttl'          => $this->isCommandSupported('HTTL'),
+                'latency_threshold' => $threshold,
+                'json'              => $this->redis->checkModule('ReJSON'),
+                'vectorset'         => $this->redis->checkModule('vectorset'),
+            ]),
+        ];
+    }
+
+    /**
+     * What the dashboard can do with this server, like the detected features of the Go memcached-manager.
+     *
+     * @param array{version: string, policy: string, keys: bool, memory: bool, hash_ttl: bool, latency_threshold: int|null, json: bool, vectorset: bool} $server
+     *
+     * @return array<int, array{label: string, available: bool, note: string}>
+     */
+    public function serverFeatures(array $server): array {
+        $since = static fn (string $minimum): bool => version_compare($server['version'], $minimum, '>=');
+        $lfu = str_contains($server['policy'], 'lfu');
+        $threshold = $server['latency_threshold'];
+        $feature = static fn (string $label, bool $available, string $yes, string $no): array => ['label' => $label, 'available' => $available, 'note' => $available ? $yes : $no];
+
+        return [
+            $feature('Browsing without touching', $since('7.2'), 'CLIENT NO-TOUCH, viewing keys keeps their LRU/LFU and idle time', 'viewing a key counts as using it, needs 7.2'),
+            $feature('KEYS', $server['keys'], 'small databases are listed at once', 'disabled, the key list always uses SCAN'),
+            $feature('Type filter in SCAN', $since('6.0'), 'SCAN TYPE, Redis skips the other types', 'filtered after the scan, needs 6.0'),
+            $feature('Key sizes', $server['memory'], 'MEMORY USAGE, in the key list, namespaces and Analysis', 'MEMORY is disabled or needs 4.0'),
+            $feature('Hot keys by use', $lfu, 'OBJECT FREQ under '.$server['policy'], 'ranked by idle time, an LFU maxmemory-policy counts the accesses'),
+            $feature('Hash field TTL', $server['hash_ttl'], 'HTTL, per field in the key view', 'needs 7.4'),
+            $feature('Latency percentiles', $since('7.0'), 'INFO latencystats in the Latency tab', 'needs 7.0'),
+            $feature('Latency monitor', $threshold !== null && $threshold > 0, 'events over '.$threshold.' ms', $threshold === null ? 'CONFIG is not allowed' : 'off, set the threshold in the Latency tab'),
+            $feature('JSON', $server['json'], 'JSON keys, the RedisJSON module', 'the RedisJSON module is not loaded'),
+            $feature('Vector sets', $server['vectorset'], 'vector set keys', 'needs 8.0'),
+        ];
     }
 
     /**
@@ -135,6 +196,13 @@ trait RedisTrait {
     }
 
     /**
+     * "Delete all" flushes only the selected database.
+     */
+    private function deleteScope(): string {
+        return 'database '.Http::get('db', (int) ($this->servers[$this->current_server]['database'] ?? 0));
+    }
+
+    /**
      * @return array<string, mixed>
      *
      * @throws Exception
@@ -164,25 +232,42 @@ trait RedisTrait {
 
         Helpers::importResultAlert();
 
-        if (Http::get('view', Config::get('listview', 'table')) === 'namespaces' && !isset($_GET['export_btn'])) {
-            // The browser loads the namespaces in batches (keysNamespaceStep()), the page itself does not scan.
-            $this->template->addGlobal('search_value', (string) Http::get('s', '', true));
+        if (isset($_POST['delete_matching'])) {
+            if (Csrf::validateToken(Http::post('csrf_token', ''))) {
+                $this->deleteMatchingKeys();
+            } else {
+                Helpers::alert('Invalid CSRF token.', 'error');
+            }
+        }
+
+        if (KeyNamespaces::shown()) {
+            $filters = $this->keyFilters();
+            $all_keys = $this->redis->databaseSize();
+            $this->template->addGlobal('search_value', $filters->values['s']);
+            KeyNamespaces::alertInvalidSearch($filters);
 
             return [
-                'keys'      => [],
-                'all_keys'  => $this->redis->databaseSize(),
-                'paginator' => '',
-                'separator' => $this->servers[$this->current_server]['separator'] ?? ':',
+                'keys'            => [],
+                'all_keys'        => $all_keys,
+                'delete_scope'    => $this->deleteScope(),
+                'paginator'       => '',
+                'key_filters'     => $filters->view(null, ['minsize' => 'Memory (bytes)']),
+                'namespace_total' => $filters->narrowed() ? null : $all_keys, // the progress of reading the top level
             ];
         }
 
         $keys = Helpers::sortBeforePaginate($this->getAllKeys(isset($_GET['export_btn'])), ['link_title' => true]);
 
+        if ($this->filter_error !== null) {
+            Helpers::alert($this->filter_error, 'error');
+        }
+
         if (isset($_GET['export_btn'])) {
             Helpers::export($this->keysTableView($keys), 'redis_backup', fn (string $key): string => bin2hex($this->redis->dump($key)));
         }
 
-        $paginator = new Paginator($keys);
+        $filters = $this->keyFilters();
+        $paginator = new Paginator($keys, [['pp', 'view', ...$filters->params()], ['p' => '']]);
         $paginated_keys = $paginator->getPaginated();
 
         if (Http::get('view', Config::get('listview', 'table')) === 'tree') {
@@ -192,10 +277,12 @@ trait RedisTrait {
         }
 
         return [
-            'keys'      => $keys_to_display,
-            'all_keys'  => $this->redis->databaseSize(),
-            'paginator' => $paginator->render(),
-            'view_key'  => Http::queryString(['s'], ['view' => 'key', 'key' => '__key__']),
+            'keys'         => $keys_to_display,
+            'all_keys'     => $this->redis->databaseSize(),
+            'delete_scope' => $this->deleteScope(),
+            'paginator'    => $paginator->render(),
+            'view_key'     => Http::queryString(['s'], ['view' => 'key', 'key' => '__key__']),
+            'key_filters'  => $filters->view(count($keys), ['minsize' => 'Memory (bytes)'], partial: $this->scan_partial),
         ];
     }
 
@@ -262,30 +349,21 @@ trait RedisTrait {
      * @throws Exception
      */
     private function mainDashboard(): string {
-        $tab = Http::get('tab', '');
-        $tab = array_key_exists($tab, $this->tabs) ? $tab : array_key_first($this->tabs);
-
-        $tab_data = match ($tab) {
+        return Helpers::route([
+            'view,key' => $this->viewKey(...),
+            'form'     => $this->form(...),
+        ], fn (): string => $this->renderTab(match ($this->currentTab()) {
             'keys' => $this->keysTab(),
             'analysis' => $this->analysisTab(),
-            'size' => $this->sizeTab(),
             'hotkeys' => $this->hotkeysTab(),
+            'commands' => $this->commandsTab(),
             'slowlog' => $this->slowlogTab(),
             'latency' => $this->latencyTab(),
             'metrics' => $this->metricsTab(),
             'clients' => $this->clientsTab(),
             'profiler' => $this->profilerTab(),
-            'moreinfo' => ['data' => $this->moreinfoTab(), 'tpl' => 'partials/info_table'],
+            'moreinfo' => $this->moreinfoTab(),
             default => [],
-        };
-
-        $tpl = $tab_data['tpl'] ?? 'dashboards/redis/'.$tab;
-        $data = $tab_data['data'] ?? $tab_data;
-
-        if (isset($data['tab_error'])) {
-            return htmlspecialchars((string) $data['tab_error']);
-        }
-
-        return $this->template->render($tpl, $data);
+        }));
     }
 }

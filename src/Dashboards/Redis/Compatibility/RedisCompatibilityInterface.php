@@ -41,18 +41,42 @@ interface RedisCompatibilityInterface {
     public function scanKeys(string $pattern, int $count, ?int $limit = null): array;
 
     /**
-     * One SCAN call, for callers that keep the cursor between requests (e.g. the namespace view).
+     * SCAN the whole keyspace, one batch of keys at a time, so that the caller can stop early.
      *
-     * @param string $cursor '0' to start; the returned cursor is '0' when the scan is complete.
+     * Each batch is keyed by the cursor that continues after it, so a scan can go on in another request.
      *
-     * @return array{0: string, 1: array<int, string>} [next cursor, keys]
+     * @param string|null $type Only keys of this type (SCAN TYPE, Redis >= 6.0). Clusters ignore it, so the caller checks the type too.
+     *
+     * @return iterable<string, array<int, string>>
      */
-    public function scanStep(string $pattern, int $count, string $cursor): array;
+    public function scanBatches(string $pattern, int $count, ?string $type = null, string $cursor = '0'): iterable;
+
+    /**
+     * Keep the dashboard's own commands (e.g. HLEN in the key list) from changing the LRU/LFU data of the keys.
+     */
+    public function noTouch(): void;
 
     /**
      * Alias to a lRem().
      */
-    public function listRem(string $key, string $value, int $count): int;
+    /**
+     * Remove the item at an index, if its SHA1 is $sha1 (when given).
+     *
+     * @return int 1 removed, 0 no such index, -1 another item is at the index now.
+     */
+    public function listRemoveIndex(string $key, int $index, string $sha1 = ''): int;
+
+    /**
+     * COPY (Redis 6.2), false when $target exists.
+     */
+    public function copyKey(string $key, string $target): bool;
+
+    /**
+     * HSCAN or SSCAN in batches, field => value for a hash, members for a set.
+     *
+     * @return iterable<int, array<int|string, string>>
+     */
+    public function collectionScan(string $type, string $key, int $count): iterable;
 
     /**
      * Alias to a xAdd().
@@ -133,6 +157,15 @@ interface RedisCompatibilityInterface {
     public function vectorRem(string $key, string $element): bool;
 
     /**
+     * MEMORY USAGE of each key (Redis >= 4.0), a removed key is left out.
+     *
+     * @param array<int, string> $keys
+     *
+     * @return array<int|string, int>
+     */
+    public function memoryUsage(array $keys): array;
+
+    /**
      * Pipeline keys for better performance.
      *
      * With $access, each key also gets 'freq' (OBJECT FREQ, LFU policies) and 'idle' (OBJECT IDLETIME, LRU policies),
@@ -145,9 +178,7 @@ interface RedisCompatibilityInterface {
     public function pipelineKeys(array $keys, bool $access = false): array;
 
     /**
-     * Get key size.
-     *
-     * Requires Redis >= 4.0.0.
+     * Get key size, requires Redis >= 4.0.0.
      */
     public function size(string $key): int;
 
@@ -247,6 +278,16 @@ interface RedisCompatibilityInterface {
      * Alias to a restore().
      */
     public function restoreKeys(string $key, int $ttl, string $value): bool;
+
+    /**
+     * Get the whole RedisJSON document as a JSON string.
+     */
+    public function jsonGet(string $key): string;
+
+    /**
+     * Replace the whole RedisJSON document with a JSON string.
+     */
+    public function jsonSet(string $key, mixed $path): bool;
 
     /**
      * Get active Pub/Sub channels with subscriber counts and the number of pattern subscriptions.

@@ -18,7 +18,8 @@ use RobiNN\Pca\Value;
 
 trait APCuKeyView {
     private function getKeySize(string $key): int {
-        $iterator = new APCUIterator('/^'.preg_quote($key, '/').'$/', APC_ITER_MEM_SIZE, 0, APC_LIST_ACTIVE);
+        // An array matches the exact key, faster than a regex.
+        $iterator = new APCUIterator([$key], APC_ITER_MEM_SIZE, 1, APC_LIST_ACTIVE);
 
         return $iterator->valid() ? $iterator->current()['mem_size'] : 0;
     }
@@ -51,8 +52,7 @@ trait APCuKeyView {
             }
         }
 
-        $mode = Http::get('value_mode', Value::MODE_FORMATTED);
-        $mode = Value::isMode($mode) ? $mode : Value::MODE_FORMATTED;
+        $mode = Value::mode();
 
         [$formatted_value, $encode_fn, $is_formatted] = Value::format($value, $mode);
 
@@ -64,56 +64,95 @@ trait APCuKeyView {
             'encode_fn'  => $encode_fn,
             'formatted'  => $is_formatted,
             'value_mode' => $mode,
+            'editable'   => Value::isEditable($value, $encode_fn),
             'edit_url'   => Http::queryString(['ttl'], ['form' => 'edit', 'key' => $key]),
             'view_url'   => Http::queryString(['ttl'], ['view' => 'key', 'key' => $key]),
             'export_url' => Http::queryString(['ttl', 'view', 'p', 'key'], ['export' => 'key']),
         ]);
     }
 
-    public function saveKey(): void {
+    /**
+     * False when the key was not saved, the form then keeps what was typed.
+     */
+    public function saveKey(): bool {
         $key = Http::post('key', '');
         $expire = Http::post('expire', 0);
         $old_key = Http::post('old_key', '');
+        $checksum = Http::post('checksum', '');
         $value = Value::converter(Http::post('value', ''), Http::post('encoder', ''), 'save');
 
-        if ($old_key !== '' && $old_key !== $key) { // @phpstan-ignore-line
-            apcu_delete($old_key);
+        if ($checksum !== '' && $checksum !== $this->valueChecksum($old_key)) {
+            return Helpers::formError(Value::changedMessage());
         }
 
-        apcu_store($key, $value, $expire);
+        if ($key === $old_key) {
+            apcu_store($key, $value, $expire);
+        } elseif (apcu_add($key, $value, $expire)) { // New and renamed keys, it refuses an existing one.
+            if ($old_key !== '') {
+                apcu_delete($old_key);
+            }
+        } else {
+            return Helpers::formError(Value::existsMessage($key));
+        }
 
         Http::redirect([], ['view' => 'key', 'key' => $key]);
+
+        return true;
+    }
+
+    /**
+     * Of the stored value, '' when the key is gone.
+     */
+    private function valueChecksum(string $key): string {
+        return $key !== '' && apcu_exists($key) ? Value::checksum(apcu_fetch($key)) : '';
     }
 
     /**
      * Add/edit form.
      */
     private function form(): string {
-        $key = Http::get('key', '', true);
-        $expire = 0;
+        $old_key = Http::get('key', '', true);
+
+        // A refused save shows the form again with what was typed.
+        $refused = false;
+
+        if (isset($_POST['submit'])) {
+            if (Csrf::validateToken(Http::post('csrf_token', ''))) {
+                $refused = !$this->saveKey();
+            } else {
+                Helpers::alert('Invalid CSRF token.', 'error');
+                $refused = true;
+            }
+        }
+
+        $key = $refused || $old_key === '' ? Http::post('key', '') : $old_key;
+        $expire = $refused ? Http::post('expire', 0) : 0;
+        $checksum = '';
 
         $encoder = Http::get('encoder', 'none');
         $value = Http::post('value', '');
 
-        if (isset($_GET['key']) && apcu_exists($key)) {
-            $value = Helpers::mixedToString(apcu_fetch($key));
-            $info = apcu_key_info($key);
-            $expire = $info['ttl'];
-        }
+        if ($old_key !== '' && apcu_exists($old_key)) {
+            $stored = apcu_fetch($old_key);
+            $checksum = Value::checksum($stored);
 
-        if (isset($_POST['submit'])) {
-            if (Csrf::validateToken(Http::post('csrf_token', ''))) {
-                $this->saveKey();
-            } else {
-                Helpers::alert('Invalid CSRF token.', 'error');
+            if (!$refused) {
+                $value = Helpers::mixedToString($stored);
+                $expire = apcu_key_info($old_key)['ttl'];
             }
         }
 
-        $value = Value::converter($value, $encoder, 'view');
+        $value = $refused ? $value : Value::converter($value, $encoder, 'view'); // What was typed is decoded already.
+
+        if (!Value::isEditable($value)) {
+            return $this->template->render('components/alert', ['message' => Value::binaryMessage(), 'alert_color' => 'error', 'inline' => true]);
+        }
 
         return $this->template->render('partials/form', [
             'exp_attr' => 'min="0"',
             'key'      => $key,
+            'old_key'  => $old_key,
+            'checksum' => $checksum,
             'value'    => $value,
             'expire'   => $expire,
             'encoders' => Config::getEncoders(),

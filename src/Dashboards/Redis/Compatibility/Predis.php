@@ -67,6 +67,14 @@ class Predis extends Client implements RedisCompatibilityInterface {
             ]);
     }
 
+    public function noTouch(): void {
+        try {
+            $this->executeRaw(['CLIENT', 'NO-TOUCH', 'ON']);
+        } catch (Throwable) {
+            // Older than 7.2.
+        }
+    }
+
     public function getType(string|int $type): string {
         return $this->data_types[$type] ?? 'unknown';
     }
@@ -115,16 +123,48 @@ class Predis extends Client implements RedisCompatibilityInterface {
     }
 
     /**
-     * @return array{0: string, 1: array<int, string>}
+     * @return iterable<string, array<int, string>>
+     *
+     * @throws Exception
      */
-    public function scanStep(string $pattern, int $count, string $cursor): array {
-        [$next, $keys] = $this->scan($cursor, ['MATCH' => $pattern, 'COUNT' => $count]);
+    public function scanBatches(string $pattern, int $count, ?string $type = null, string $cursor = '0'): iterable {
+        do {
+            $args = ['SCAN', $cursor, 'MATCH', $pattern, 'COUNT', (string) $count, ...($type !== null ? ['TYPE', $type] : [])];
+            $reply = $this->executeRaw($args);
 
-        return [(string) $next, $keys];
+            if (!is_array($reply) || !isset($reply[0], $reply[1]) || !is_array($reply[1])) {
+                return;
+            }
+
+            $cursor = (string) $reply[0];
+
+            yield $cursor => $reply[1];
+        } while ($cursor !== '0');
     }
 
-    public function listRem(string $key, string $value, int $count): int {
-        return $this->lrem($key, $count, $value);
+    /**
+     * @return iterable<int, array<int|string, string>>
+     */
+    public function collectionScan(string $type, string $key, int $count): iterable {
+        $cursor = '0';
+
+        do {
+            [$cursor, $batch] = $type === 'hash' ? $this->hscan($key, $cursor, ['COUNT' => $count]) : $this->sscan($key, $cursor, ['COUNT' => $count]);
+
+            if (is_array($batch) && $batch !== []) {
+                yield $batch;
+            }
+        } while ((string) $cursor !== '0');
+    }
+
+    public function listRemoveIndex(string $key, int $index, string $sha1 = ''): int {
+        [$script, $args] = $this->listRemoveScript($index, $sha1);
+
+        return (int) $this->eval($script, 1, $key, ...$args);
+    }
+
+    public function copyKey(string $key, string $target): bool {
+        return $this->copy($key, $target) === 1;
     }
 
     /**
@@ -217,18 +257,21 @@ class Predis extends Client implements RedisCompatibilityInterface {
     /**
      * @param array<int, string> $keys
      *
+     * @return array<int|string, int>
+     */
+    public function memoryUsage(array $keys): array {
+        return $this->usageResults($keys, $this->eval($this->memoryUsageScript(), count($keys), ...$keys));
+    }
+
+    /**
+     * @param array<int, string> $keys
+     *
      * @return array<string, mixed>
      */
     public function pipelineKeys(array $keys, bool $access = false): array {
-        $lua_script = file_get_contents(__DIR__.'/get_key_info.lua');
+        $script_sha = $this->keyInfoSha(fn (string $script): mixed => $this->script('load', $script));
 
-        if ($lua_script === false) {
-            return [];
-        }
-
-        $script_sha = $this->script('load', $lua_script);
-
-        if (!$script_sha) {
+        if ($script_sha === null) {
             return [];
         }
 

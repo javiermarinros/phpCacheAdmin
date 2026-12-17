@@ -9,12 +9,13 @@ declare(strict_types=1);
 namespace RobiNN\Pca\Dashboards\Memcached;
 
 use RobiNN\Pca\Format;
+use RobiNN\Pca\Helpers;
 
 trait MemcachedPanels {
     /**
      * @return array<int|string, mixed>
      */
-    private function getPanelsData(bool $command_stats = false): array {
+    private function getPanelsData(): array {
         try {
             $title = '';
 
@@ -29,7 +30,7 @@ trait MemcachedPanels {
 
             $info = $this->memcached->getServerStats();
 
-            $stats = [
+            return [
                 [
                     'title' => $title,
                     'data'  => [
@@ -59,15 +60,23 @@ trait MemcachedPanels {
                 ],
                 $this->networkPanel($info),
             ];
-
-            if ($command_stats) {
-                return array_merge($stats, $this->commandsStatsData($info));
-            }
-
-            return $stats;
         } catch (MemcachedException $e) {
             return ['error' => $e->getMessage()];
         }
+    }
+
+    /**
+     * Per second since the previous refresh of the Commands tab, null on the first one.
+     *
+     * @param array<int|string, mixed> $info
+     *
+     * @return array<string, float>|null
+     */
+    private function counterRates(array $info): ?array {
+        $counts = array_map(intval(...), array_intersect_key($info, array_flip(self::STAT_COUNTERS)));
+        $server = Helpers::getServerTitle($this->servers[$this->current_server] ?? []);
+
+        return $this->sessionRates('memcached_counters_'.md5($server), $counts, (int) ($info['uptime'] ?? 0));
     }
 
     /**
@@ -110,5 +119,16 @@ trait MemcachedPanels {
                 'Free'  => Format::bytes($limit_maxbytes - $bytes),
             ],
         ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     *
+     * @throws MemcachedException
+     */
+    private function commandsStatsTab(): array {
+        $info = $this->memcached->getServerStats();
+
+        return $this->commandsData($info, $this->counterRates($info)) + ['refresh' => 5];
     }
 }

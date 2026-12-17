@@ -11,10 +11,13 @@ namespace Tests\Dashboards\APCu;
 use APCUIterator;
 use JsonException;
 use PHPUnit\Framework\Attributes\DataProvider;
+use ReflectionException;
 use RobiNN\Pca\Dashboards\APCu\APCuDashboard;
 use RobiNN\Pca\Helpers;
 use RobiNN\Pca\Http;
 use RobiNN\Pca\Template;
+use RobiNN\Pca\Value;
+use Tests\Request;
 use Tests\TestCase;
 
 final class APCuTest extends TestCase {
@@ -31,9 +34,9 @@ final class APCuTest extends TestCase {
     }
 
     protected function tearDown(): void {
-        $_GET = [];
-        $_POST = [];
-        $_FILES = [];
+        Request::get([]);
+        Request::post([]);
+        Request::files([]);
 
         apcu_clear_cache();
     }
@@ -79,9 +82,9 @@ final class APCuTest extends TestCase {
     public function testSaveKey(): void {
         $key = 'pu-test-save';
 
-        $_POST['key'] = $key;
-        $_POST['value'] = 'test-value';
-        $_POST['encoder'] = 'none';
+        Request::setPost('key', $key);
+        Request::setPost('value', 'test-value');
+        Request::setPost('encoder', 'none');
 
         Http::stopRedirect();
         $this->dashboard->saveKey();
@@ -89,10 +92,73 @@ final class APCuTest extends TestCase {
         $this->assertSame('test-value', Helpers::mixedToString(apcu_fetch($key)));
     }
 
+    /**
+     * @param array<string, mixed> $post
+     */
+    private function saveForm(array $post): bool {
+        Request::post(array_merge(['encoder' => 'none', 'expire' => '0'], $post));
+        Http::stopRedirect();
+
+        return $this->dashboard->saveKey();
+    }
+
+    public function testNewKeyDoesNotOverwriteAnExistingKey(): void {
+        apcu_store('pu-new-exists', 'original');
+
+        $this->assertFalse($this->saveForm(['key' => 'pu-new-exists', 'old_key' => '', 'value' => 'new']));
+        $this->assertSame('original', apcu_fetch('pu-new-exists'));
+    }
+
+    public function testRenameDoesNotOverwriteAnExistingKey(): void {
+        apcu_store('pu-rename-a', 'a');
+        apcu_store('pu-rename-b', 'b');
+
+        $this->assertFalse($this->saveForm(['key' => 'pu-rename-b', 'old_key' => 'pu-rename-a', 'value' => 'a']));
+        $this->assertSame('a', apcu_fetch('pu-rename-a'));
+        $this->assertSame('b', apcu_fetch('pu-rename-b'));
+    }
+
+    public function testRenameToAFreeName(): void {
+        apcu_store('pu-rename-old', 'value');
+
+        $this->assertTrue($this->saveForm(['key' => 'pu-rename-new', 'old_key' => 'pu-rename-old', 'value' => 'value']));
+        $this->assertSame('value', apcu_fetch('pu-rename-new'));
+        $this->assertFalse(apcu_exists('pu-rename-old'));
+    }
+
+    public function testEditIsRefusedWhenTheValueChanged(): void {
+        apcu_store('pu-edit-changed', 'opened');
+        $checksum = Value::checksum('opened');
+        apcu_store('pu-edit-changed', 'changed by someone else');
+
+        $this->assertFalse($this->saveForm(['key' => 'pu-edit-changed', 'old_key' => 'pu-edit-changed', 'value' => 'mine', 'checksum' => $checksum]));
+        $this->assertSame('changed by someone else', apcu_fetch('pu-edit-changed'));
+    }
+
+    /**
+     * @throws ReflectionException
+     */
+    public function testRefusedSaveKeepsWhatWasTypedInTheForm(): void {
+        apcu_store('pu-form-exists', 'original');
+        $_SESSION['csrf_token'] = 'pu-test-csrf';
+        Request::get(['form' => 'new']);
+        Request::post(['submit' => '', 'csrf_token' => 'pu-test-csrf', 'key' => 'pu-form-exists', 'old_key' => '', 'value' => 'my draft', 'encoder' => 'none', 'expire' => '0']);
+        Http::stopRedirect();
+
+        try {
+            $form = (string) $this->callPrivate($this->dashboard, 'form');
+        } finally {
+            unset($_SESSION['csrf_token']);
+        }
+
+        $this->assertStringContainsString('my draft', $form);
+        $this->assertSame('original', apcu_fetch('pu-form-exists'));
+    }
+
     public function testGetAllKeysTableView(): void {
         apcu_store('pu-test-table1', 'value1');
         apcu_store('pu-test-table2', 'value2');
-        $_GET['s'] = 'pu-test-table';
+        Request::setGet('s', 'pu-test-table');
 
         $result = $this->dashboard->getAllKeys();
 
@@ -125,7 +191,7 @@ final class APCuTest extends TestCase {
         apcu_store('pu-test-tree1:sub1', 'value1');
         apcu_store('pu-test-tree1:sub2', 'value2');
         apcu_store('pu-test-tree2', 'value3');
-        $_GET['s'] = 'pu-test-tree';
+        Request::setGet('s', 'pu-test-tree');
 
         $result = $this->dashboard->getAllKeys();
 
@@ -162,7 +228,7 @@ final class APCuTest extends TestCase {
      * @throws JsonException
      */
     public function testAjaxPanels(): void {
-        $_GET['panels'] = '';
+        Request::setGet('panels', '');
 
         $panels = $this->dashboard->ajax();
 
@@ -177,8 +243,8 @@ final class APCuTest extends TestCase {
         $key = 'pu-test-ajax-view';
         apcu_store($key, 'view-data');
 
-        $_GET['view'] = 'key';
-        $_GET['key'] = $key;
+        Request::setGet('view', 'key');
+        Request::setGet('key', $key);
 
         $rendered = $this->dashboard->ajax();
 
@@ -193,8 +259,8 @@ final class APCuTest extends TestCase {
         $key = 'pu-test-ajax';
         apcu_store($key, 'data');
 
-        $_GET['delete'] = '';
-        $_POST['delete'] = json_encode(base64_encode($key), JSON_THROW_ON_ERROR);
+        Request::setGet('delete', '');
+        Request::setPost('delete', json_encode(base64_encode($key), JSON_THROW_ON_ERROR));
         $this->setCsrfToken(false);
 
         $this->assertSame(Helpers::alert('Invalid CSRF token.', 'error'), $this->dashboard->ajax());
@@ -208,8 +274,8 @@ final class APCuTest extends TestCase {
         $key = 'pu-test-ajax';
         apcu_store($key, 'data');
 
-        $_GET['delete'] = '';
-        $_POST['delete'] = json_encode(base64_encode($key), JSON_THROW_ON_ERROR);
+        Request::setGet('delete', '');
+        Request::setPost('delete', json_encode(base64_encode($key), JSON_THROW_ON_ERROR));
         $this->setCsrfToken();
 
         $this->assertSame(
@@ -249,13 +315,13 @@ final class APCuTest extends TestCase {
         $tmp_file_path = tempnam(sys_get_temp_dir(), 'pu-');
         file_put_contents($tmp_file_path, $exported_json);
 
-        $_FILES['import'] = [
+        Request::setFile('import', [
             'name'     => 'test_import.json',
             'type'     => 'application/json',
             'tmp_name' => $tmp_file_path,
             'error'    => UPLOAD_ERR_OK,
             'size'     => filesize($tmp_file_path),
-        ];
+        ]);
 
         Http::stopRedirect();
 
@@ -391,5 +457,95 @@ final class APCuTest extends TestCase {
 
     public function testMemoryMapWithoutSegments(): void {
         $this->assertSame([], $this->dashboard->memoryMap([]));
+    }
+
+    /**
+     * @param array<string, string> $filters
+     *
+     * @return array<int, string>
+     */
+    private function filteredKeys(array $filters): array {
+        Request::get($filters);
+        $keys = array_map(static fn (array $item): string => (string) $item['key'], $this->dashboard->getAllKeys());
+        sort($keys);
+
+        return $keys;
+    }
+
+    public function testKeyFilters(): void {
+        apcu_store('pu-filter:small', 'x');
+        apcu_store('pu-filter:big', str_repeat('x', 5000));
+        apcu_store('pu-filter:ttl', 'x', 60);
+        apcu_store('pu-filter:read', 'x');
+        apcu_fetch('pu-filter:read');
+        apcu_store('other:pu-filter', 'x');
+
+        $this->assertSame(['other:pu-filter', 'pu-filter:big', 'pu-filter:read', 'pu-filter:small', 'pu-filter:ttl'], $this->filteredKeys(['s' => 'pu-filter']));
+        $this->assertSame(['pu-filter:big', 'pu-filter:read', 'pu-filter:small', 'pu-filter:ttl'], $this->filteredKeys(['s' => 'pu-filter:', 'match' => 'prefix']));
+        $this->assertSame(['pu-filter:big', 'pu-filter:small'], $this->filteredKeys(['s' => '^pu-filter:(big|small)$', 'match' => 'regex']));
+        $this->assertSame(['pu-filter:big'], $this->filteredKeys(['s' => 'pu-filter', 'minsize' => '1000']));
+        $this->assertSame(['pu-filter:ttl'], $this->filteredKeys(['s' => 'pu-filter', 'expin' => '120']));
+        $this->assertNotContains('pu-filter:ttl', $this->filteredKeys(['s' => 'pu-filter', 'noexp' => '1']));
+        $this->assertNotContains('pu-filter:read', $this->filteredKeys(['s' => 'pu-filter', 'nf' => '1']));
+    }
+
+    /**
+     * @throws ReflectionException
+     */
+    public function testNamespaceView(): void {
+        for ($i = 0; $i < 3; $i++) {
+            apcu_store('pu-ns:user:'.$i, 'x');
+        }
+
+        apcu_store('pu-ns:cache:page:1', str_repeat('x', 3000));
+        apcu_store('pu-ns:config', 'x');
+
+        $data = $this->dashboard->namespaceStep('pu-ns', 500);
+        $namespaces = array_column($data['namespaces'], null, 'name');
+
+        $this->assertSame('0', $data['cursor']);
+        $this->assertSame(3, $namespaces['user']['count']);
+        $this->assertTrue($namespaces['cache']['nested']);
+        $this->assertSame(['pu-ns:config'], array_column($data['keys'], 0));
+
+        Request::get(['minsize' => '1000']);
+        $this->assertSame(['cache'], array_column($this->dashboard->namespaceStep('pu-ns', 500)['namespaces'], 'name'));
+
+        Request::get([]);
+        $this->assertSame(['cursor' => '0', 'deleted' => 3], $this->callPrivate($this->dashboard, 'deleteNamespaceStep', 'pu-ns:user'));
+        $this->assertFalse(apcu_exists('pu-ns:user:0'));
+        $this->assertTrue(apcu_exists('pu-ns:config'));
+    }
+
+    /**
+     * @throws ReflectionException
+     */
+    public function testDeleteMatchingKeys(): void {
+        for ($i = 0; $i < 5; $i++) {
+            apcu_store('pu-bulk:'.$i, 'x');
+        }
+
+        apcu_store('pu-keep', 'x');
+        Request::get(['s' => 'pu-bulk:', 'match' => 'prefix']);
+
+        $message = (string) $this->callPrivate($this->dashboard, 'deleteMatchingKeys');
+
+        $this->assertStringContainsString('5 matching keys have been deleted', $message);
+        $this->assertFalse(apcu_exists('pu-bulk:0'));
+        $this->assertTrue(apcu_exists('pu-keep'));
+    }
+
+    /**
+     * @throws ReflectionException
+     */
+    public function testBinaryValueCannotBeEdited(): void {
+        $key = 'pu-binary';
+        apcu_store($key, "\x00\x01\xff\xfe binary \x80");
+
+        Request::get(['view' => 'key', 'key' => $key]);
+        $this->assertStringContainsString('Binary value, it cannot be edited as text.', $this->dashboard->ajax());
+
+        Request::get(['form' => 'edit', 'key' => $key]);
+        $this->assertStringContainsString('This value is binary data', (string) $this->callPrivate($this->dashboard, 'form'));
     }
 }

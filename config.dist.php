@@ -62,6 +62,8 @@ return [
             //'path' => '/var/run/redis/redis-server.sock', // Unix domain socket (optional).
             //'databases' => 16, // Number of databases, use this if the CONFIG command is disabled (optional).
             //'separator' => ':', // Separator for tree view (optional).
+            //'readonly' => true, // Block all destructive actions only on this server (optional).
+            //'color' => 'red', // Mark the server, e.g. production: red, orange, amber, green, teal, blue, violet, pink, gray or a #hex code (optional).
         ],
     ],
     'memcachedoptions' => [
@@ -75,6 +77,8 @@ return [
             //'path' => '/var/run/memcached/memcached.sock', // Unix domain socket (optional).
             //'separator' => ':', // Separator for tree view (optional).
             //'extension' => true, // Enable Memcached extension only for get and set operations (optional).
+            //'readonly' => true, // Block all destructive actions only on this server (optional).
+            //'color' => 'red', // Mark the server, e.g. production: red, orange, amber, green, teal, blue, violet, pink, gray or a #hex code (optional).
         ],
     ],
     'apcu' => [
@@ -106,6 +110,7 @@ return [
     // Security
     //'authtoken' => '', // Token for the metrics cronjob, only used when auth is enabled. Generate a long random one, e.g. `php -r "echo bin2hex(random_bytes(32));"`.
     'securityheaders' => true, // Send CSP, X-Frame-Options, X-Content-Type-Options and Referrer-Policy - default true.
+    //'auditlog' => __DIR__.'/tmp/audit.log', // Log every requested change (deletes, edits, imports, flushes, console commands, settings...) as one JSON line, with the user and IP. Keep it out of the web root - default off.
     //'allowedhosts' => ['127.0.0.1', 'localhost'], // Refuse requests with any other Host or Origin (port is ignored). Recommended without auth, it protects against DNS rebinding - default [] (any host).
     // Decoding / Encoding functions
     'converters' => [
@@ -137,28 +142,28 @@ return [
     ],
     // Formatting functions, it runs after decoding
     'formatters' => [
-        'unserialize' => static function (string $value): ?string {
-            $unserialized_value = @unserialize($value, ['allowed_classes' => false]);
-            if ($unserialized_value !== false && is_array($unserialized_value)) {
-                try {
-                    return json_encode($unserialized_value, JSON_THROW_ON_ERROR);
-                } catch (JsonException) {
-                    return null;
-                }
-            }
-
-            return null;
-        },
+        'unserialize' => RobiNN\Pca\Value::unserialize(...), // Arrays and objects, no class is created.
+        // igbinary and msgpack create the classes of the objects they hold, enable them only for values you trust.
+        /*'igbinary' => static fn (string $value): ?string => function_exists('igbinary_unserialize') && str_starts_with($value, "\x00\x00\x00\x02")
+            ? RobiNN\Pca\Value::json(@igbinary_unserialize($value)) : null,
+        'msgpack' => static fn (string $value): ?string => function_exists('msgpack_unpack') && preg_match('/^[\x80-\x9f\xdc-\xdf]/', $value) === 1
+            ? RobiNN\Pca\Value::json(@msgpack_unpack($value)) : null,*/
     ],
     // Customizations
     //'timezone' => 'Europe/Bratislava', // Leave empty (or commented out) to get it automatically obtained.
     'timeformat' => 'd. m. Y H:i:s',
     'decimalsep' => ',',
     'thousandssep' => ' ',
-    'listview' => 'table', // table/tree/namespaces - default key list view
-    'nsperpage' => 100, // Number of namespaces per page in namespace view - default 100
-    'nstitlekeys' => 25, // Namespaces with up to this many direct keys list their names on hover - default 25
+    'listview' => 'table', // table/tree/namespaces - default key list view, namespaces in Redis, Memcached and APCu
     'keymodal' => false, // Open the key view in a modal instead of a separate page - default false
+    'defaulttabs' => [
+        // The tab a dashboard opens on, by the dashboard key. Not set or not available: the first tab.
+        //'redis' => 'analysis', // keys, analysis, hotkeys, commands, slowlog, latency, metrics, clients, pubsub, profiler, console, moreinfo
+        //'memcached' => 'analysis', // keys, analysis, commands_stats, slabs, items, metrics, connections, watcher, console, moreinfo
+        //'opcache' => 'health', // scripts, health, treemap, preload, warmup, moreinfo
+        //'apcu' => 'analysis', // keys, analysis, health, moreinfo
+        //'realpath' => 'health', // keys, health
+    ],
     'sortthreshold' => 100_000, // Above this many keys a column sort only orders the page on screen, sorting them all would need too much memory. 0 disables the limit - default 100_000
     'panelrefresh' => 30, // In seconds, refresh interval for panels - default 30
     'metricsrefresh' => 60, // In seconds, refresh interval for metrics - default 60
